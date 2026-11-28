@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ghi Bài Giảng</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #6b7280;
+    --line: #e3e6eb; --accent: #1f6feb; --accent-soft: #e8f0fe;
+    --rec: #d93025; --ok: #188038; --interim: #8a94a6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --card: #1b2029; --text: #e6e9ef; --muted: #9aa3b2;
+      --line: #2b3240; --accent: #6ea8ff; --accent-soft: #1d2a40;
+      --rec: #ff6b5e; --ok: #4cc27a; --interim: #7d8799;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+  header h1 { margin: 0 0 4px; font-size: 1.5rem; }
+  header p { margin: 0 0 16px; color: var(--muted); font-size: .95rem; }
+  .grid { display: grid; grid-template-columns: 1fr 300px; gap: 16px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, select {
+    font: inherit; color: var(--text); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  }
+  input[type=text] { flex: 1 1 220px; min-width: 0; }
+  button {
+    font: inherit; cursor: pointer; border-radius: 8px; padding: 8px 14px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text);
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.danger { color: var(--rec); }
+  .controls { margin: 14px 0 10px; }
+  .status { display: flex; align-items: center; gap: 10px; margin-left: auto; color: var(--muted); font-size: .9rem; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+  .dot.on { background: var(--rec); animation: pulse 1.2s infinite; }
+  .dot.paused { background: #e3a008; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  .timer { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text); }
+  #transcript {
+    min-height: 420px; max-height: 62vh; overflow-y: auto;
+    border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px;
+    background: var(--bg); outline: none; white-space: pre-wrap; word-wrap: break-word;
+  }
+  #transcript:focus { border-color: var(--accent); }
+  #transcript .ts { color: var(--accent); font-size: .8rem; font-weight: 600; user-select: none; }
+  #interim { color: var(--interim); font-style: italic; min-height: 1.6em; margin-top: 8px; }
+  .placeholder { color: var(--muted); }
+  .meta { color: var(--muted); font-size: .85rem; margin-top: 8px; display: flex; gap: 14px; flex-wrap: wrap; }
+  .export { margin-top: 12px; }
+  h2 { font-size: 1rem; margin: 0 0 10px; }
+  .list { display: flex; flex-direction: column; gap: 8px; max-height: 60vh; overflow-y: auto; }
+  .item { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; cursor: pointer; }
+  .item:hover, .item.active { border-color: var(--accent); background: var(--accent-soft); }
+  .item b { display: block; font-size: .92rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item small { color: var(--muted); }
+  .warn { background: #fff4e5; color: #8a4b00; border: 1px solid #f5c27a; border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; display: none; }
+  @media (prefers-color-scheme: dark) { .warn { background: #3a2a12; color: #ffd08a; border-color: #7a5520; } }
+  label.chk { display: flex; align-items: center; gap: 6px; font-size: .9rem; color: var(--muted); }
+  .tips { font-size: .85rem; color: var(--muted); margin-top: 14px; }
+  .tips li { margin-bottom: 4px; }
+  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
+    padding: 8px 16px; border-radius: 8px; opacity: 0; transition: opacity .25s; pointer-events: none; }
+  .toast.show { opacity: .95; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🎙️ Ghi Bài Giảng</h1>
+    <p>Chuyển giọng nói của giảng viên thành văn bản theo thời gian thực. Tự động lưu trên trình duyệt của bạn.</p>
+  </header>
+
+  <div class="warn" id="warn"></div>
+
+  <div class="grid">
+    <main class="card">
+      <div class="row">
+        <input type="text" id="title" placeholder="Tên buổi học (VD: Tài chính doanh nghiệp – Chương 3)">
+        <select id="lang" title="Ngôn ngữ giảng viên nói">
+          <option value="vi-VN">Tiếng Việt</option>
+          <option value="en-US">English (US)</option>
+          <option value="en-GB">English (UK)</option>
+        </select>
+      </div>
+
+      <div class="row controls">
+        <button class="primary" id="btnStart">● Bắt đầu ghi</button>
+        <button id="btnPause" disabled>❚❚ Tạm dừng</button>
+        <button id="btnStop" disabled>■ Kết thúc</button>
+        <label class="chk" title="Lưu thêm file âm thanh để nghe lại khi chữ bị nhận sai"><input type="checkbox" id="recAudio" checked> Ghi âm dự phòng</label>
+        <div class="status"><span class="dot" id="dot"></span><span id="statusText">Sẵn sàng</span><span class="timer" id="timer">00:00:00</span></div>
+      </div>
+
+      <div id="transcript" contenteditable="true" spellcheck="false"></div>
+      <div id="interim"></div>
+
+      <div class="meta">
+        <span id="wordCount">0 từ</span>
+        <span id="saveState">—</span>
+        <span>💡 Bạn có thể bấm vào văn bản để sửa trực tiếp</span>
+      </div>
+
+      <div class="row export">
+        <button id="btnCopy">📋 Sao chép</button>
+        <button id="btnTxt">⬇ Tải .txt</button>
+        <button id="btnDoc">⬇ Tải Word (.doc)</button>
+        <button id="btnAudio" disabled>🔊 Tải ghi âm</button>
+        <button id="btnNew">＋ Buổi mới</button>
+      </div>
+    </main>
+
+    <aside class="card">
+      <h2>📚 Bài giảng đã lưu</h2>
+      <div class="list" id="list"></div>
+      <ul class="tips">
+        <li>Dùng <b>Chrome</b> hoặc <b>Edge</b>, cần có Internet.</li>
+        <li>Đặt điện thoại/laptop gần giảng viên hoặc gần loa lớp.</li>
+        <li>Giữ tab này mở; màn hình sẽ được giữ sáng khi đang ghi.</li>
+        <li>Văn bản lưu trong trình duyệt này; nhớ tải file về để giữ lâu dài.</li>
+      </ul>
+    </aside>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const STORE = 'lectures_v1';
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  const els = {
+    title: $('title'), lang: $('lang'), start: $('btnStart'), pause: $('btnPause'), stop: $('btnStop'),
+    transcript: $('transcript'), interim: $('interim'), dot: $('dot'), status: $('statusText'),
+    timer: $('timer'), words: $('wordCount'), save: $('saveState'), list: $('list'), recAudio: $('recAudio'),
+    audioBtn: $('btnAudio'),
+  };
+
+  // ---------- State ----------
+  let lectures = load();
+  let current = null;          // lecture object being edited
+  let rec = null;              // SpeechRecognition instance
+  let state = 'idle';          // idle | recording | paused
+  let elapsed = 0, tickStart = 0, timerId = null;
+  let wakeLock = null, mediaRec = null, audioChunks = [], audioUrl = null, stream = null;
+  let lastFinalAt = 0;
+
+  function load() { try { return JSON.parse(localStorage.getItem(STORE)) || []; } catch { return []; } }
+  function persist() {
+    try { localStorage.setItem(STORE, JSON.stringify(lectures)); els.save.textContent = '✓ Đã lưu ' + new Date().toLocaleTimeString('vi-VN'); }
+    catch { els.save.textContent = '⚠ Không lưu được (bộ nhớ đầy?)'; }
+  }
+
+  function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 1800); }
+  const fmt = s => [s / 3600, (s % 3600) / 60, s % 60].map(v => String(Math.floor(v)).padStart(2, '0')).join(':');
+  const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+  // ---------- Lecture management ----------
+  function newLecture() {
+    current = { id: Date.now().toString(36), title: '', createdAt: new Date().toISOString(), lang: els.lang.value, html: '', duration: 0 };
+    elapsed = 0; els.timer.textContent = fmt(0);
+    els.title.value = ''; els.transcript.innerHTML = ''; els.interim.textContent = '';
+    if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = null; }
+    els.audioBtn.disabled = true;
+    showPlaceholder(); updateCount(); renderList();
+  }
+  function openLecture(id) {
+    if (state !== 'idle') return toast('Hãy kết thúc buổi đang ghi trước');
+    const l = lectures.find(x => x.id === id); if (!l) return;
+    current = l; els.title.value = l.title; els.lang.value = l.lang || 'vi-VN';
+    els.transcript.innerHTML = l.html; elapsed = l.duration || 0; els.timer.textContent = fmt(elapsed);
+    els.audioBtn.disabled = true; showPlaceholder(); updateCount(); renderList();
+  }
+  function saveCurrent() {
+    if (!current) return;
+    current.title = els.title.value.trim();
+    current.html = isPlaceholder() ? '' : els.transcript.innerHTML;
+    current.lang = els.lang.value; current.duration = Math.floor(elapsed);
+    if (!current.html && !current.title) return;
+    const i = lectures.findIndex(x => x.id === current.id);
+    if (i < 0) lectures.unshift(current); else lectures[i] = current;
+    persist(); renderList();
+  }
+  function deleteLecture(id, ev) {
+    ev.stopPropagation();
+    if (!confirm('Xóa bài giảng này?')) return;
+    lectures = lectures.filter(x => x.id !== id); persist();
+    if (current && current.id === id) newLecture(); else renderList();
+  }
+  function renderList() {
+    els.list.innerHTML = '';
+    if (!lectures.length) { els.list.innerHTML = '<small class="placeholder">Chưa có bài giảng nào.</small>'; return; }
+    lectures.forEach(l => {
+      const d = document.createElement('div');
+      d.className = 'item' + (current && current.id === l.id ? ' active' : '');
+      d.innerHTML = `<b>${esc(l.title || 'Chưa đặt tên')}</b><small>${new Date(l.createdAt).toLocaleString('vi-VN')} · ${fmt(l.duration || 0)}</small>
+        <button class="danger" style="float:right;padding:0 8px;margin-top:-20px" title="Xóa">✕</button>`;
+      d.onclick = () => openLecture(l.id);
+      d.querySelector('button').onclick = e => deleteLecture(l.id, e);
+      els.list.appendChild(d);
+    });
+  }
+
+  // ---------- Transcript helpers ----------
+  const PH = 'Bấm “Bắt đầu ghi” và lời giảng sẽ xuất hiện ở đây…';
+  function isPlaceholder() { return els.transcript.dataset.ph === '1'; }
+  function showPlaceholder() {
+    if (!els.transcript.textContent.trim()) { els.transcript.innerHTML = `<span class="placeholder">${PH}</span>`; els.transcript.dataset.ph = '1'; }
+  }
+  function clearPlaceholder() { if (isPlaceholder()) { els.transcript.innerHTML = ''; els.transcript.dataset.ph = '0'; } }
+  els.transcript.addEventListener('focus', clearPlaceholder);
+  els.transcript.addEventListener('blur', () => { showPlaceholder(); saveCurrent(); });
+  els.transcript.addEventListener('input', () => { updateCount(); debouncedSave(); });
+  els.title.addEventListener('input', debouncedSave);
+
+  let saveT; function debouncedSave() { clearTimeout(saveT); saveT = setTimeout(saveCurrent, 800); }
+
+  function plainText() {
+    if (isPlaceholder()) return '';
+    return els.transcript.innerText.replace(/\n{3,}/g, '\n\n').trim();
+  }
+  function updateCount() {
+    const n = plainText().split(/\s+/).filter(Boolean).length;
+    els.words.textContent = n.toLocaleString('vi-VN') + ' từ';
+  }
+
+  function appendFinal(text) {
+    text = text.trim(); if (!text) return;
+    clearPlaceholder();
+    text = text.charAt(0).toUpperCase() + text.slice(1);
+    if (!/[.!?…,;:]$/.test(text)) text += '.';
+    const now = Date.now();
+    // Start a new paragraph (with timestamp) after a pause of 8s+ or every ~60s
+    const lastP = els.transcript.lastElementChild;
+    const needNewP = !lastP || lastP.tagName !== 'P' || now - lastFinalAt > 8000 || (lastP.dataset.t && elapsed - +lastP.dataset.t > 60);
+    if (needNewP) {
+      const p = document.createElement('p');
+      p.dataset.t = Math.floor(elapsed);
+      p.innerHTML = `<span class="ts" contenteditable="false">[${fmt(Math.floor(elapsed))}]</span> `;
+      p.appendChild(document.createTextNode(text));
+      els.transcript.appendChild(p);
+    } else {
+      lastP.appendChild(document.createTextNode(' ' + text));
+    }
+    lastFinalAt = now;
+    els.transcript.scrollTop = els.transcript.scrollHeight;
+    updateCount(); debouncedSave();
+  }
+
+  // ---------- Speech recognition ----------
+  function buildRecognizer() {
+    const r = new SR();
+    r.lang = els.lang.value; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
+    r.onresult = e => {
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const res = e.results[i];
+        if (res.isFinal) appendFinal(res[0].transcript); else interim += res[0].transcript;
+      }
+      els.interim.textContent = interim;
+      if (interim) els.transcript.scrollTop = els.transcript.scrollHeight;
+    };
+    r.onerror = e => {
+      if (e.error === 'no-speech' || e.error === 'aborted') return;
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        showWarn('Trình duyệt chưa được cấp quyền micro. Bấm biểu tượng 🔒 trên thanh địa chỉ → cho phép Micro, rồi thử lại.');
+        stop();
+      } else if (e.error === 'network') {
+        setStatus('Mất mạng – đang thử lại…');
+      } else {
+        setStatus('Lỗi: ' + e.error);
+      }
+    };
+    // Chrome stops recognition after silence / ~60s; restart automatically while recording.
+    r.onend = () => {
+      els.interim.textContent && appendFinal(els.interim.textContent);
+      els.interim.textContent = '';
+      if (state === 'recording') setTimeout(() => { if (state === 'recording') try { r.start(); } catch {} }, 250);
+    };
+    return r;
+  }
+
+  async function start() {
+    if (!SR) return;
+    if (!current) newLecture();
+    clearPlaceholder();
+    if (!els.title.value.trim()) els.title.value = 'Bài giảng ' + new Date().toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' });
+    if (state === 'idle' && els.recAudio.checked) await startAudio();
+    rec = buildRecognizer();
+    try { rec.start(); } catch (err) { console.warn(err); }
+    state = 'recording'; lastFinalAt = 0;
+    tickStart = performance.now(); timerId = setInterval(tick, 500);
+    if (mediaRec && mediaRec.state === 'paused') mediaRec.resume();
+    requestWakeLock(); setUI();
+  }
+  function pause() {
+    if (state !== 'recording') return;
+    state = 'paused'; rec && rec.stop(); tick(); clearInterval(timerId);
+    if (mediaRec && mediaRec.state === 'recording') mediaRec.pause();
+    setUI(); saveCurrent();
+  }
+  function stop() {
+    const was = state; state = 'idle';
+    if (rec) { rec.onend = null; try { rec.stop(); } catch {} }
+    if (els.interim.textContent) { appendFinal(els.interim.textContent); els.interim.textContent = ''; }
+    if (was === 'recording') tick();
+    clearInterval(timerId); stopAudio(); releaseWakeLock(); setUI(); saveCurrent();
+    if (was !== 'idle') toast('Đã lưu bài giảng');
+  }
+  function tick() {
+    const now = performance.now(); elapsed += (now - tickStart) / 1000; tickStart = now;
+    els.timer.textContent = fmt(Math.floor(elapsed));
+  }
+  function setStatus(t) { els.status.textContent = t; }
+  function setUI() {
+    els.start.disabled = state === 'recording';
+    els.start.textContent = state === 'paused' ? '▶ Tiếp tục' : '● Bắt đầu ghi';
+    els.pause.disabled = state !== 'recording';
+    els.stop.disabled = state === 'idle';
+    els.lang.disabled = state !== 'idle'; els.recAudio.disabled = state !== 'idle';
+    els.dot.className = 'dot' + (state === 'recording' ? ' on' : state === 'paused' ? ' paused' : '');
+    setStatus({ idle: 'Sẵn sàng', recording: 'Đang ghi…', paused: 'Tạm dừng' }[state]);
+  }
+
+  // ---------- Backup audio recording ----------
+  async function startAudio() {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      audioChunks = [];
+      mediaRec = new MediaRecorder(stream);
+      mediaRec.ondataavailable = e => e.data.size && audioChunks.push(e.data);
+      mediaRec.onstop = () => {
+        if (!audioChunks.length) return;
+        const blob = new Blob(audioChunks, { type: mediaRec.mimeType || 'audio/webm' });
+        if (audioUrl) URL.revokeObjectURL(audioUrl);
+        audioUrl = URL.createObjectURL(blob); els.audioBtn.disabled = false;
+        toast('Ghi âm sẵn sàng để tải về');
+      };
+      mediaRec.start(10000);
+    } catch (err) {
+      console.warn('Audio backup unavailable', err); mediaRec = null;
+    }
+  }
+  function stopAudio() {
+    if (mediaRec && mediaRec.state !== 'inactive') mediaRec.stop();
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null;
+  }
+
+  // ---------- Keep screen awake ----------
+  async function requestWakeLock() { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {} }
+  function releaseWakeLock() { try { wakeLock && wakeLock.release(); } catch {} wakeLock = null; }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && state === 'recording') requestWakeLock(); });
+
+  // ---------- Export ----------
+  function fileName(ext) {
+    const base = (els.title.value.trim() || 'bai-giang').replace(/[\\/:*?"<>|]+/g, '').slice(0, 80);
+    return `${base}.${ext}`;
+  }
+  function download(blob, name) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+  function header() {
+    const d = current ? new Date(current.createdAt).toLocaleString('vi-VN') : '';
+    return { title: els.title.value.trim() || 'Bài giảng', date: d, dur: fmt(Math.floor(elapsed)) };
+  }
+  $('btnCopy').onclick = async () => {
+    const t = plainText(); if (!t) return toast('Chưa có nội dung');
+    try { await navigator.clipboard.writeText(t); toast('Đã sao chép'); } catch { toast('Không sao chép được'); }
+  };
+  $('btnTxt').onclick = () => {
+    const t = plainText(); if (!t) return toast('Chưa có nội dung');
+    const h = header();
+    download(new Blob([`${h.title}\nNgày: ${h.date}\nThời lượng: ${h.dur}\n\n${t}\n`], { type: 'text/plain;charset=utf-8' }), fileName('txt'));
+  };
+  $('btnDoc').onclick = () => {
+    const t = plainText(); if (!t) return toast('Chưa có nội dung');
+    const h = header();
+    const body = Array.from(els.transcript.querySelectorAll('p')).map(p => `<p>${esc(p.innerText)}</p>`).join('') || `<p>${esc(t)}</p>`;
+    const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"><title>${esc(h.title)}</title>
+      <style>body{font-family:'Times New Roman';font-size:13pt;line-height:1.5}h1{font-size:16pt}</style></head>
+      <body><h1>${esc(h.title)}</h1><p><i>Ngày: ${esc(h.date)} · Thời lượng: ${h.dur}</i></p>${body}</body></html>`;
+    download(new Blob(['﻿', html], { type: 'application/msword' }), fileName('doc'));
+  };
+  els.audioBtn.onclick = () => {
+    if (!audioUrl) return;
+    const a = document.createElement('a'); a.href = audioUrl; a.download = fileName('webm'); a.click();
+  };
+  $('btnNew').onclick = () => { if (state !== 'idle') stop(); saveCurrent(); newLecture(); };
+
+  els.start.onclick = start; els.pause.onclick = pause; els.stop.onclick = stop;
+  window.addEventListener('beforeunload', e => { saveCurrent(); if (state !== 'idle') { e.preventDefault(); e.returnValue = ''; } });
+
+  // ---------- Init ----------
+  function showWarn(msg) { const w = $('warn'); w.innerHTML = msg; w.style.display = 'block'; }
+  if (!SR) {
+    showWarn('⚠ Trình duyệt này không hỗ trợ nhận dạng giọng nói. Vui lòng mở trang bằng <b>Google Chrome</b> hoặc <b>Microsoft Edge</b> (máy tính hoặc Android).');
+    els.start.disabled = true;
+  } else if (!window.isSecureContext) {
+    showWarn('⚠ Cần mở trang qua <b>https://</b> (hoặc localhost) thì micro mới hoạt động.');
+  }
+  newLecture();
+  if (lectures.length) openLecture(lectures[0].id);
+})();
+</script>
+</body>
+</html>
