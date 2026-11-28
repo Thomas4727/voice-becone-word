@@ -124,6 +124,7 @@
         <select id="mic" title="Chọn micro (VD: micro cài áo, tai nghe Bluetooth)"><option value="">Mặc định</option></select>
         <label class="chk" title="Dùng bộ lọc của trình duyệt + chỉ giữ dải tần giọng nói"><input type="checkbox" id="denoise" checked> Lọc tiếng ồn</label>
         <label class="chk" title="Âm thanh nhỏ hơn vạch đỏ sẽ bị bỏ qua (tiếng nói chuyện xa, tiếng xì xào)">Bỏ qua tiếng nhỏ: <input type="range" id="gate" min="0" max="60" value="0"></label>
+        <button id="btnTest" title="Kiểm tra micro có nghe thấy không">🎤 Thử micro</button>
         <div class="meter" title="Mức âm lượng hiện tại; vạch đỏ là ngưỡng bỏ qua"><div class="bar" id="bar"></div><div class="th" id="th"></div></div>
         <div class="hint" id="audioHint">Kéo thanh "Bỏ qua tiếng nhỏ" sao cho vạch đỏ nằm <b>trên</b> mức tiếng xì xào nhưng <b>dưới</b> mức giọng giảng viên.</div>
       </div>
@@ -390,7 +391,7 @@
     els.stop.disabled = state === 'idle';
     els.lang.disabled = state !== 'idle'; els.recAudio.disabled = state !== 'idle';
     els.mic.disabled = state !== 'idle' || els.source.value === 'tab'; els.denoise.disabled = state !== 'idle';
-    els.source.disabled = state !== 'idle';
+    els.source.disabled = state !== 'idle'; $('btnTest').disabled = state !== 'idle' || testing;
     [els.source, els.mic, els.denoise, els.gate, els.recAudio].forEach(e => { if (e.dataset.mobileOff) e.disabled = true; });
     els.dot.className = 'dot' + (state === 'recording' ? ' on' : state === 'paused' ? ' paused' : '');
     setStatus({ idle: 'Sẵn sàng', recording: 'Đang ghi…', paused: 'Tạm dừng' }[state]);
@@ -443,6 +444,49 @@
     else if (!useTrack) els.hint.innerHTML = '⚠ Trình duyệt này chỉ nhận dạng từ <b>micro mặc định</b> và chưa áp được bộ lọc cho phần chữ (bộ lọc vẫn áp cho file ghi âm). Hãy cập nhật Chrome/Edge lên bản mới nhất.';
     if (extra) els.hint.innerHTML = extra;
   }
+
+  // ---------- Mic test: listen for 8s and say in plain words whether the mic hears anything ----------
+  let testing = false;
+  async function testMic() {
+    if (state !== 'idle' || testing) return;
+    const btn = $('btnTest'); testing = true; btn.disabled = true;
+    let s, c;
+    try {
+      s = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: els.mic.value ? { exact: els.mic.value } : undefined } });
+    } catch (err) {
+      testing = false; btn.disabled = false; log('Thử micro: không mở được (' + err.name + ')');
+      els.hint.innerHTML = err.name === 'NotAllowedError'
+        ? '❌ <b>Micro bị chặn.</b> Bấm biểu tượng 🔒 / ⚙ bên trái thanh địa chỉ → <b>Micrô: Cho phép</b>, rồi tải lại trang. Nếu vẫn bị: Windows → <b>Cài đặt → Quyền riêng tư → Micrô</b> → bật cho phép ứng dụng (cả "ứng dụng máy tính") dùng micro; Mac → <b>Cài đặt hệ thống → Quyền riêng tư → Micrô</b> → bật Google Chrome.'
+        : err.name === 'NotFoundError' ? '❌ <b>Không tìm thấy micro nào.</b> Máy tính bàn thường không có micro sẵn – hãy cắm tai nghe có micro.'
+        : err.name === 'NotReadableError' ? '❌ <b>Micro đang bị ứng dụng khác chiếm</b> (Zoom, Meet, Teams, Zalo gọi…). Tắt ứng dụng đó rồi thử lại.'
+        : '❌ Không mở được micro: ' + err.name;
+      return;
+    }
+    listMics();
+    const label = s.getAudioTracks()[0].label || 'micro mặc định';
+    c = new AudioContext(); await c.resume();
+    const an = c.createAnalyser(); an.fftSize = 1024; c.createMediaStreamSource(s).connect(an);
+    const buf = new Float32Array(an.fftSize); let peak = -Infinity, loud = 0; const t0 = performance.now();
+    await new Promise(done => {
+      const id = setInterval(() => {
+        an.getFloatTimeDomainData(buf); let sum = 0; for (const v of buf) sum += v * v;
+        const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-9); peak = Math.max(peak, db); if (db > -45) loud++;
+        els.bar.style.width = Math.max(0, Math.min(100, (db - MIN_DB) / -MIN_DB * 100)) + '%';
+        const left = Math.ceil((8000 - (performance.now() - t0)) / 1000);
+        btn.textContent = '🎤 Hãy nói… ' + left + 's';
+        els.hint.innerHTML = '🎤 Đang thử <b>' + esc(label) + '</b> – hãy nói to vài câu. Thanh xanh phải nhảy lên khi bạn nói.';
+        if (left <= 0) { clearInterval(id); done(); }
+      }, 50);
+    });
+    s.getTracks().forEach(t => t.stop()); c.close();
+    els.bar.style.width = '0'; btn.textContent = '🎤 Thử micro'; testing = false; btn.disabled = false;
+    log('Thử micro "' + label + '": cao nhất ' + Math.round(peak) + ' dB, ' + Math.round(loud * 50 / 100) / 10 + 's có tiếng');
+    els.hint.innerHTML =
+      peak < -60 ? '❌ <b>Micro không nghe thấy gì</b> (' + esc(label) + '). Có thể Chrome đang dùng nhầm micro hoặc micro bị tắt tiếng: chọn micro khác ở ô "Micro" bên cạnh rồi thử lại; kiểm tra nút tắt micro trên laptop/tai nghe; Windows: chuột phải biểu tượng loa → <b>Cài đặt âm thanh → Đầu vào</b> → chọn đúng micro và nói thử.'
+      : peak < -45 || loud < 10 ? '⚠ <b>Micro nghe được nhưng rất nhỏ</b> (cao nhất ' + Math.round(peak) + ' dB). Hãy nói to hơn / để micro gần hơn, hoặc tăng âm lượng micro trong cài đặt âm thanh của máy.'
+      : '✅ <b>Micro hoạt động tốt</b> (' + esc(label) + '). Nếu bấm "Bắt đầu ghi" mà vẫn không ra chữ, mở ô 🔧 Chẩn đoán bên dưới và chụp màn hình gửi hỗ trợ.';
+  }
+  $('btnTest').onclick = testMic;
 
   async function listMics() {
     try {
