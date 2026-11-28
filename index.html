@@ -71,6 +71,14 @@
   label.chk { display: flex; align-items: center; gap: 6px; font-size: .9rem; color: var(--muted); }
   .tips { font-size: .85rem; color: var(--muted); margin-top: 14px; }
   .tips li { margin-bottom: 4px; }
+  .audio-row { margin-bottom: 12px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 10px; font-size: .9rem; }
+  .audio-row select { max-width: 240px; }
+  .audio-row input[type=range] { width: 120px; }
+  .meter { position: relative; flex: 1 1 140px; min-width: 120px; height: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .meter .bar { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--ok); transition: width .08s; }
+  .meter .bar.gated { background: var(--interim); }
+  .meter .th { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--rec); left: 0; }
+  .hint { color: var(--muted); font-size: .8rem; width: 100%; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
     padding: 8px 16px; border-radius: 8px; opacity: 0; transition: opacity .25s; pointer-events: none; }
   .toast.show { opacity: .95; }
@@ -102,6 +110,15 @@
         <button id="btnStop" disabled>■ Kết thúc</button>
         <label class="chk" title="Lưu thêm file âm thanh để nghe lại khi chữ bị nhận sai"><input type="checkbox" id="recAudio" checked> Ghi âm dự phòng</label>
         <div class="status"><span class="dot" id="dot"></span><span id="statusText">Sẵn sàng</span><span class="timer" id="timer">00:00:00</span></div>
+      </div>
+
+      <div class="row audio-row">
+        <span>🎧 Micro:</span>
+        <select id="mic" title="Chọn micro (VD: micro cài áo, tai nghe Bluetooth)"><option value="">Mặc định</option></select>
+        <label class="chk" title="Dùng bộ lọc của trình duyệt + chỉ giữ dải tần giọng nói"><input type="checkbox" id="denoise" checked> Lọc tiếng ồn</label>
+        <label class="chk" title="Âm thanh nhỏ hơn vạch đỏ sẽ bị bỏ qua (tiếng nói chuyện xa, tiếng xì xào)">Bỏ qua tiếng nhỏ: <input type="range" id="gate" min="0" max="60" value="0"></label>
+        <div class="meter" title="Mức âm lượng hiện tại; vạch đỏ là ngưỡng bỏ qua"><div class="bar" id="bar"></div><div class="th" id="th"></div></div>
+        <div class="hint" id="audioHint">Kéo thanh "Bỏ qua tiếng nhỏ" sao cho vạch đỏ nằm <b>trên</b> mức tiếng xì xào nhưng <b>dưới</b> mức giọng giảng viên.</div>
       </div>
 
       <div id="transcript" contenteditable="true" spellcheck="false"></div>
@@ -146,8 +163,11 @@
     title: $('title'), lang: $('lang'), start: $('btnStart'), pause: $('btnPause'), stop: $('btnStop'),
     transcript: $('transcript'), interim: $('interim'), dot: $('dot'), status: $('statusText'),
     timer: $('timer'), words: $('wordCount'), save: $('saveState'), list: $('list'), recAudio: $('recAudio'),
-    audioBtn: $('btnAudio'),
+    audioBtn: $('btnAudio'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
   };
+  // Chrome 135+ can recognise speech from a given (filtered) audio track; older browsers always use the default mic.
+  const chromeMajor = +((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || 0);
+  let useTrack = chromeMajor >= 135;
 
   // ---------- State ----------
   let lectures = load();
@@ -288,7 +308,7 @@
     r.onend = () => {
       els.interim.textContent && appendFinal(els.interim.textContent);
       els.interim.textContent = '';
-      if (state === 'recording') setTimeout(() => { if (state === 'recording') try { r.start(); } catch {} }, 250);
+      if (state === 'recording') setTimeout(() => { if (state === 'recording') startRec(r); }, 250);
     };
     return r;
   }
@@ -298,9 +318,9 @@
     if (!current) newLecture();
     clearPlaceholder();
     if (!els.title.value.trim()) els.title.value = 'Bài giảng ' + new Date().toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' });
-    if (state === 'idle' && els.recAudio.checked) await startAudio();
+    if (state === 'idle') await startPipeline();
     rec = buildRecognizer();
-    try { rec.start(); } catch (err) { console.warn(err); }
+    startRec(rec);
     state = 'recording'; lastFinalAt = 0;
     tickStart = performance.now(); timerId = setInterval(tick, 500);
     if (mediaRec && mediaRec.state === 'paused') mediaRec.resume();
@@ -317,7 +337,7 @@
     if (rec) { rec.onend = null; try { rec.stop(); } catch {} }
     if (els.interim.textContent) { appendFinal(els.interim.textContent); els.interim.textContent = ''; }
     if (was === 'recording') tick();
-    clearInterval(timerId); stopAudio(); releaseWakeLock(); setUI(); saveCurrent();
+    clearInterval(timerId); stopPipeline(); releaseWakeLock(); setUI(); saveCurrent();
     if (was !== 'idle') toast('Đã lưu bài giảng');
   }
   function tick() {
@@ -331,16 +351,104 @@
     els.pause.disabled = state !== 'recording';
     els.stop.disabled = state === 'idle';
     els.lang.disabled = state !== 'idle'; els.recAudio.disabled = state !== 'idle';
+    els.mic.disabled = state !== 'idle'; els.denoise.disabled = state !== 'idle';
     els.dot.className = 'dot' + (state === 'recording' ? ' on' : state === 'paused' ? ' paused' : '');
     setStatus({ idle: 'Sẵn sàng', recording: 'Đang ghi…', paused: 'Tạm dừng' }[state]);
   }
 
-  // ---------- Backup audio recording ----------
-  async function startAudio() {
+  // ---------- Audio pipeline: mic -> noise filter -> voice band -> noise gate ----------
+  // Output feeds both speech recognition (when supported) and the backup recording.
+  let ctx = null, procTrack = null, analyser = null, gateGain = null, meterId = null, gateOpenUntil = 0;
+  const MIN_DB = -70; // meter range: -70 dB .. 0 dB
+  const gateDb = () => +els.gate.value === 0 ? -Infinity : MIN_DB + +els.gate.value; // slider 0 = off
+
+  function drawThreshold() {
+    const v = +els.gate.value;
+    els.th.style.display = v === 0 ? 'none' : 'block';
+    els.th.style.left = (v / -MIN_DB * 100) + '%';
+  }
+  els.gate.addEventListener('input', () => { drawThreshold(); try { localStorage.setItem('gate', els.gate.value); } catch {} });
+
+  function startRec(r) {
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      if (useTrack && procTrack && procTrack.readyState === 'live') r.start(procTrack); else r.start();
+    } catch (err) {
+      if (err.name === 'TypeError' && useTrack) { useTrack = false; updateHint(); try { r.start(); } catch {} }
+      else console.warn(err);
+    }
+  }
+  function updateHint(extra) {
+    if (!useTrack) els.hint.innerHTML = '⚠ Trình duyệt này chỉ nhận dạng từ <b>micro mặc định</b> và chưa áp được bộ lọc cho phần chữ (bộ lọc vẫn áp cho file ghi âm). Hãy cập nhật Chrome/Edge lên bản mới nhất.';
+    if (extra) els.hint.innerHTML = extra;
+  }
+
+  async function listMics() {
+    try {
+      const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+      const keep = els.mic.value;
+      els.mic.innerHTML = '<option value="">Mặc định</option>' + devs.filter(d => d.deviceId && d.deviceId !== 'default')
+        .map((d, i) => `<option value="${d.deviceId}">${esc(d.label || 'Micro ' + (i + 1))}</option>`).join('');
+      els.mic.value = keep;
+    } catch {}
+  }
+  navigator.mediaDevices?.addEventListener?.('devicechange', listMics);
+
+  async function startPipeline() {
+    const filter = els.denoise.checked;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: {
+        deviceId: els.mic.value ? { exact: els.mic.value } : undefined,
+        echoCancellation: filter, noiseSuppression: filter, autoGainControl: true, channelCount: 1,
+      } });
+    } catch (err) {
+      console.warn('Mic unavailable', err); stream = null; procTrack = null; return;
+    }
+    listMics();
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.resume();
+    let node = ctx.createMediaStreamSource(stream);
+    if (filter) {
+      // Keep only the speech band: cuts hum, fans, footsteps (low) and hiss/clatter (high).
+      const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 100;
+      const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 7000;
+      node.connect(hp); hp.connect(lp); node = lp;
+    }
+    analyser = ctx.createAnalyser(); analyser.fftSize = 1024;
+    gateGain = ctx.createGain();
+    const dest = ctx.createMediaStreamDestination();
+    node.connect(analyser); node.connect(gateGain); gateGain.connect(dest);
+    procTrack = dest.stream.getAudioTracks()[0];
+
+    // Level meter + noise gate: mute anything quieter than the threshold (with a short hold so words aren't clipped).
+    const buf = new Float32Array(analyser.fftSize);
+    meterId = setInterval(() => {
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0; for (const s of buf) sum += s * s;
+      const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-9);
+      const now = performance.now();
+      if (db >= gateDb()) gateOpenUntil = now + 700;
+      const open = now < gateOpenUntil;
+      gateGain.gain.setTargetAtTime(open ? 1 : 0, ctx.currentTime, open ? 0.01 : 0.08);
+      els.bar.style.width = Math.max(0, Math.min(100, (db - MIN_DB) / -MIN_DB * 100)) + '%';
+      els.bar.classList.toggle('gated', !open);
+    }, 50);
+
+    if (els.recAudio.checked) startAudio(dest.stream);
+    updateHint();
+  }
+  function stopPipeline() {
+    clearInterval(meterId); meterId = null;
+    els.bar.style.width = '0'; els.bar.classList.remove('gated');
+    stopAudio();
+    if (ctx) { ctx.close(); ctx = null; }
+    procTrack = null;
+  }
+
+  // ---------- Backup audio recording ----------
+  function startAudio(src) {
+    try {
       audioChunks = [];
-      mediaRec = new MediaRecorder(stream);
+      mediaRec = new MediaRecorder(src);
       mediaRec.ondataavailable = e => e.data.size && audioChunks.push(e.data);
       mediaRec.onstop = () => {
         if (!audioChunks.length) return;
@@ -413,6 +521,8 @@
   } else if (!window.isSecureContext) {
     showWarn('⚠ Cần mở trang qua <b>https://</b> (hoặc localhost) thì micro mới hoạt động.');
   }
+  try { const g = localStorage.getItem('gate'); if (g !== null) els.gate.value = g; } catch {}
+  drawThreshold(); listMics(); updateHint();
   newLecture();
   if (lectures.length) openLecture(lectures[0].id);
 })();
