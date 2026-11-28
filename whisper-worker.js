@@ -8,10 +8,17 @@ let asr = null;
 let language = 'vietnamese';
 const post = msg => self.postMessage(msg);
 
-async function load(model, device, large) {
-  // large-v3-turbo: 4-bit everywhere to keep the download ~0.5 GB (GPU only).
+async function load(model, device, large, hq) {
+  // large-v3-turbo "high quality": 16-bit encoder (accurate and fast on GPUs with shader-f16) + 4-bit decoder (~1.4 GB).
+  // large-v3-turbo compressed: 4-bit everywhere (~0.5 GB) – smaller but less accurate.
   // Small models on WebGPU: full-precision encoder + 4-bit decoder. CPU (wasm): 8-bit everywhere.
-  const dtype = large ? { encoder_model: 'q4', decoder_model_merged: 'q4' }
+  let f16 = false;
+  if (hq) {
+    try { f16 = (await navigator.gpu.requestAdapter())?.features.has('shader-f16'); } catch {}
+    post({ type: 'log', msg: f16 ? 'Card đồ họa hỗ trợ 16-bit → dùng bản chất lượng cao' : 'Card đồ họa không hỗ trợ 16-bit → dùng bản nén' });
+  }
+  const dtype = large && f16 ? { encoder_model: 'fp16', decoder_model_merged: 'q4' }
+    : large ? { encoder_model: 'q4', decoder_model_merged: 'q4' }
     : device === 'webgpu' ? { encoder_model: 'fp32', decoder_model_merged: 'q4' }
     : { encoder_model: 'q8', decoder_model_merged: 'q8' };
   asr = await pipeline('automatic-speech-recognition', model, {
@@ -27,7 +34,7 @@ self.onmessage = async ({ data }) => {
     const devices = data.large ? ['webgpu'] : data.device === 'webgpu' ? ['webgpu', 'wasm'] : ['wasm'];
     for (const device of devices) {
       try {
-        await load(data.model, device, data.large);
+        await load(data.model, device, data.large, data.hq);
         post({ type: 'ready', device });
         return;
       } catch (err) {

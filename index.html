@@ -112,7 +112,8 @@
         <select id="wmodel" title="Mô hình Whisper" style="display:none">
           <option value="onnx-community/whisper-base">Whisper base – nhẹ (~80–150 MB), nhanh</option>
           <option value="onnx-community/whisper-small">Whisper small – chính xác hơn (~250 MB), cần máy mạnh</option>
-          <option value="onnx-community/whisper-large-v3-turbo">Whisper large-v3-turbo – chính xác nhất (~0,5–1 GB), cần card đồ họa</option>
+          <option value="onnx-community/whisper-large-v3-turbo#fp16">Whisper large-v3-turbo chất lượng cao (~1,4 GB), cần card đồ họa</option>
+          <option value="onnx-community/whisper-large-v3-turbo">Whisper large-v3-turbo bản nén (~0,5 GB) – nhẹ hơn nhưng kém chính xác</option>
         </select>
       </div>
       <div class="row" id="groqRow" style="display:none;margin-top:8px">
@@ -642,10 +643,10 @@
   }
 
   function whisperLoad() {
-    const model = els.wmodel.value;
-    if (W.worker && W.model === model) { W.worker.postMessage({ type: 'language', language: whisperLang() }); return; }
+    const choice = els.wmodel.value, model = choice.split('#')[0], hq = choice.endsWith('#fp16');
+    if (W.worker && W.model === choice) { W.worker.postMessage({ type: 'language', language: whisperLang() }); return; }
     if (W.worker) W.worker.terminate();
-    W.model = model; W.ready = false; W.busy = false; W.files = {};
+    W.model = choice; W.ready = false; W.busy = false; W.files = {};
     W.worker = new Worker('whisper-worker.js', { type: 'module' });
     W.worker.onmessage = ({ data }) => {
       if (data.type === 'progress') {
@@ -669,6 +670,13 @@
       } else if (data.type === 'result') {
         const job = W.job; W.job = null; W.busy = false;
         if (data.err) log('Whisper lỗi khi nhận dạng: ' + data.err);
+        if (job && job.sent) {
+          // Speed check: how long it took vs. how long the audio was (needs < 1 to keep up with the lecture).
+          const took = (performance.now() - job.sent) / 1000, rtf = took / job.secs;
+          log(`Whisper: ${job.secs.toFixed(1)}s âm thanh xử lý mất ${took.toFixed(1)}s` + (rtf > 1 ? ' – CHẬM hơn lời nói' : ''));
+          W.slow = rtf > 1 ? (W.slow || 0) + 1 : 0;
+          if (W.slow === 3) els.hint.innerHTML = `🐢 Máy xử lý chậm hơn lời giảng (${took.toFixed(0)}s cho ${job.secs.toFixed(0)}s âm thanh), nên chữ sẽ hiện trễ dần. Chữ vẫn đầy đủ sau khi bấm Kết thúc. Muốn nhanh và chính xác hơn: dùng <b>Groq</b>.`;
+        }
         handleText(data.text, job, 'Whisper');
         whisperPump();
       }
@@ -684,7 +692,7 @@
     }
     const device = navigator.gpu && !model.includes('small') ? 'webgpu' : 'wasm';
     log('Đang tải Whisper ' + model.split('whisper-').pop() + ' (' + device + ')…');
-    W.worker.postMessage({ type: 'load', model, device, large, language: whisperLang() });
+    W.worker.postMessage({ type: 'load', model, device, large, hq, language: whisperLang() });
   }
 
   function whisperFeed(samples) {
@@ -714,7 +722,7 @@
     if (!W.busy && W.queue.length && (cloud || (W.ready && W.worker))) {
       W.job = W.queue.shift(); W.busy = true;
       if (cloud) groqTranscribe(W.job);
-      else W.worker.postMessage({ type: 'transcribe', audio: W.job.audio, prompt: buildPrompt() });
+      else { W.job.sent = performance.now(); W.job.secs = W.job.audio.length / 16000; W.worker.postMessage({ type: 'transcribe', audio: W.job.audio }); }
     }
     const n = W.queue.length + (W.busy ? 1 : 0);
     els.interim.textContent = engine() !== 'google' && (n || (!cloud && !W.ready && W.worker))
