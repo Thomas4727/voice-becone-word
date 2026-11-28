@@ -104,6 +104,14 @@
           <option value="en-US">English (US)</option>
           <option value="en-GB">English (UK)</option>
         </select>
+        <select id="engine" title="Bộ chuyển giọng nói thành chữ">
+          <option value="google">Nhận dạng: Google (nhanh, cần mạng)</option>
+          <option value="whisper">Nhận dạng: Whisper (chạy trên máy)</option>
+        </select>
+        <select id="wmodel" title="Mô hình Whisper" style="display:none">
+          <option value="onnx-community/whisper-base">Whisper base – nhẹ (~80–150 MB), nhanh</option>
+          <option value="onnx-community/whisper-small">Whisper small – chính xác hơn (~250 MB), cần máy mạnh</option>
+        </select>
       </div>
 
       <div class="row controls">
@@ -173,7 +181,7 @@
     title: $('title'), lang: $('lang'), start: $('btnStart'), pause: $('btnPause'), stop: $('btnStop'),
     transcript: $('transcript'), interim: $('interim'), dot: $('dot'), status: $('statusText'),
     timer: $('timer'), words: $('wordCount'), save: $('saveState'), list: $('list'), recAudio: $('recAudio'),
-    audioBtn: $('btnAudio'), source: $('source'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
+    audioBtn: $('btnAudio'), engine: $('engine'), wmodel: $('wmodel'), source: $('source'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
   };
   // Chrome 135+ can recognise speech from a given (filtered) audio track; older browsers always use the default mic.
   const chromeMajor = +((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || 0);
@@ -274,7 +282,8 @@
     els.words.textContent = n.toLocaleString('vi-VN') + ' từ';
   }
 
-  function appendFinal(text) {
+  function appendFinal(text, tsSec) {
+    const at = Math.floor(tsSec ?? elapsed);
     text = text.trim(); if (!text) return;
     clearPlaceholder();
     text = text.charAt(0).toUpperCase() + text.slice(1);
@@ -282,11 +291,11 @@
     const now = Date.now();
     // Start a new paragraph (with timestamp) after a pause of 8s+ or every ~60s
     const lastP = els.transcript.lastElementChild;
-    const needNewP = !lastP || lastP.tagName !== 'P' || now - lastFinalAt > 8000 || (lastP.dataset.t && elapsed - +lastP.dataset.t > 60);
+    const needNewP = !lastP || lastP.tagName !== 'P' || now - lastFinalAt > 8000 || (lastP.dataset.t && at - +lastP.dataset.t > 60);
     if (needNewP) {
       const p = document.createElement('p');
-      p.dataset.t = Math.floor(elapsed);
-      p.innerHTML = `<span class="ts" contenteditable="false">[${fmt(Math.floor(elapsed))}]</span> `;
+      p.dataset.t = at;
+      p.innerHTML = `<span class="ts" contenteditable="false">[${fmt(at)}]</span> `;
       p.appendChild(document.createTextNode(text));
       els.transcript.appendChild(p);
     } else {
@@ -354,15 +363,21 @@
   }
 
   async function start() {
-    if (!SR) return;
+    const whisper = engine() === 'whisper';
+    if (!SR && !whisper) return;
     if (!current) newLecture();
     clearPlaceholder();
     if (!els.title.value.trim()) els.title.value = 'Bài giảng ' + new Date().toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' });
-    const simple = $('simple').checked && els.source.value !== 'tab';
+    const simple = !whisper && $('simple').checked && els.source.value !== 'tab';
     if (simple) { tabMode = false; log('Chế độ đơn giản: không mở micro riêng, chỉ bộ nhận dạng dùng micro'); }
-    if (state === 'idle' && !isMobile && !simple && (await startPipeline()) === false) return;
-    rec = buildRecognizer();
-    startRec(rec);
+    if (state === 'idle' && (!isMobile || whisper) && !simple && (await startPipeline()) === false) return;
+    if (whisper) {
+      if (state === 'idle' && !ctx) { showWarn('⚠ Whisper cần mở được micro (hoặc tab). Hãy bấm "🎤 Thử micro" để kiểm tra.'); return; }
+      rec = null; whisperLoad();
+    } else {
+      rec = buildRecognizer();
+      startRec(rec);
+    }
     state = 'recording'; lastFinalAt = 0; loudMs = 0; networkErrors = 0; lastResultAt = performance.now();
     tickStart = performance.now(); timerId = setInterval(tick, 500);
     if (mediaRec && mediaRec.state === 'paused') mediaRec.resume();
@@ -370,14 +385,15 @@
   }
   function pause() {
     if (state !== 'recording') return;
-    state = 'paused'; rec && rec.stop(); tick(); clearInterval(timerId);
+    state = 'paused'; rec && rec.stop(); tick(); clearInterval(timerId); whisperFlush();
     if (mediaRec && mediaRec.state === 'recording') mediaRec.pause();
     setUI(); saveCurrent();
   }
   function stop() {
     const was = state; state = 'idle';
     if (rec) { rec.onend = null; try { rec.stop(); } catch {} }
-    if (els.interim.textContent) { appendFinal(els.interim.textContent); els.interim.textContent = ''; }
+    if (engine() === 'whisper') whisperFlush();
+    else if (els.interim.textContent) { appendFinal(els.interim.textContent); els.interim.textContent = ''; }
     if (was === 'recording') tick();
     clearInterval(timerId); stopPipeline(); releaseWakeLock(); setUI(); saveCurrent();
     if (was !== 'idle') toast('Đã lưu bài giảng');
@@ -393,6 +409,7 @@
     els.pause.disabled = state !== 'recording';
     els.stop.disabled = state === 'idle';
     els.lang.disabled = state !== 'idle'; els.recAudio.disabled = state !== 'idle';
+    els.engine.disabled = state !== 'idle'; els.wmodel.disabled = state !== 'idle';
     els.mic.disabled = state !== 'idle' || els.source.value === 'tab'; els.denoise.disabled = state !== 'idle';
     els.source.disabled = state !== 'idle'; $('simple').disabled = state !== 'idle'; $('btnTest').disabled = state !== 'idle' || testing;
     [els.source, els.mic, els.denoise, els.gate, els.recAudio].forEach(e => { if (e.dataset.mobileOff) e.disabled = true; });
@@ -563,7 +580,7 @@
       if (state === 'recording' && now - lastLevelLog > 5000) { log('mức âm cao nhất 5s qua: ' + Math.round(peakDb) + ' dB' + (gateDb() > -Infinity ? ' (ngưỡng chặn ' + Math.round(gateDb()) + ' dB)' : '')); peakDb = -Infinity; lastLevelLog = now; }
       // Watchdog: if clear speech is reaching the filter but the recognizer returns nothing,
       // this browser can't recognise from the filtered track -> fall back to the mic directly.
-      if (useTrack && state === 'recording' && db >= Math.max(gateDb(), -55)) loudMs += 50;
+      if (useTrack && engine() === 'google' && state === 'recording' && db >= Math.max(gateDb(), -55)) loudMs += 50;
       if (useTrack && state === 'recording' && loudMs > 2500 && now - lastResultAt > 5000) switchToDirectMic();
       const open = now < gateOpenUntil;
       gateGain.gain.setTargetAtTime(open ? 1 : 0, ctx.currentTime, open ? 0.01 : 0.08);
@@ -571,6 +588,13 @@
       els.bar.classList.toggle('gated', !open);
     }, 50);
 
+    if (engine() === 'whisper') {
+      // Tap the filtered/gated audio, downsample to 16 kHz and cut it into phrases for Whisper.
+      const sp = ctx.createScriptProcessor(4096, 1, 1), mute = ctx.createGain(); mute.gain.value = 0;
+      gateGain.connect(sp); sp.connect(mute); mute.connect(ctx.destination);
+      const ratio = ctx.sampleRate / 16000;
+      sp.onaudioprocess = e => { if (state === 'recording') whisperFeed(downsample(e.inputBuffer.getChannelData(0), ratio)); };
+    }
     if (els.recAudio.checked) startAudio(dest.stream);
     if (!tabMode) updateHint();
   }
@@ -581,6 +605,117 @@
     if (ctx) { ctx.close(); ctx = null; }
     procTrack = null;
   }
+
+  // ---------- Whisper engine (runs on this computer, no Google needed) ----------
+  const engine = () => els.engine.value;
+  const W = { worker: null, model: '', ready: false, busy: false, queue: [], job: null,
+              buf: [], len: 0, start: 0, speech: 0, silence: 0, files: {} };
+  const whisperLang = () => els.lang.value.startsWith('vi') ? 'vietnamese' : 'english';
+  // Phrases Whisper tends to invent on silence/music (from YouTube subtitles in its training data).
+  const HALLU = /subscribe|đăng ký kênh|ghiền mì gõ|la la school|amara\.org|vietsub|phụ đề (bởi|được)|cảm ơn (các bạn )?đã (theo dõi|xem)|hãy like/i;
+
+  function downsample(input, ratio) {
+    const n = Math.floor(input.length / ratio), out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = Math.floor(i * ratio), b = Math.min(input.length, Math.floor((i + 1) * ratio));
+      let sum = 0; for (let j = a; j < b; j++) sum += input[j];
+      out[i] = sum / Math.max(1, b - a);
+    }
+    return out;
+  }
+
+  function whisperLoad() {
+    const model = els.wmodel.value;
+    if (W.worker && W.model === model) { W.worker.postMessage({ type: 'language', language: whisperLang() }); return; }
+    if (W.worker) W.worker.terminate();
+    W.model = model; W.ready = false; W.busy = false; W.files = {};
+    W.worker = new Worker('whisper-worker.js', { type: 'module' });
+    W.worker.onmessage = ({ data }) => {
+      if (data.type === 'progress') {
+        const p = data.p;
+        if (p.status === 'progress' && p.total) {
+          W.files[p.file] = [p.loaded, p.total];
+          const [l, t] = Object.values(W.files).reduce((a, [x, y]) => [a[0] + x, a[1] + y], [0, 0]);
+          els.hint.innerHTML = `⬇ Đang tải mô hình Whisper: <b>${Math.round(l / t * 100)}%</b> (${(l / 1048576).toFixed(0)} / ${(t / 1048576).toFixed(0)} MB). Chỉ tải lần đầu; trong lúc chờ, lời giảng vẫn được ghi lại và sẽ chuyển thành chữ sau.`;
+        }
+      } else if (data.type === 'ready') {
+        W.ready = true;
+        log('Whisper sẵn sàng (' + (data.device === 'webgpu' ? 'GPU' : 'CPU') + ')');
+        els.hint.innerHTML = '✅ Whisper đã sẵn sàng, chạy bằng <b>' + (data.device === 'webgpu' ? 'card đồ họa (nhanh)' : 'CPU') + '</b>. Chữ sẽ hiện sau mỗi câu, chậm vài giây.';
+        whisperPump();
+      } else if (data.type === 'log') {
+        log('Whisper: ' + data.msg);
+      } else if (data.type === 'error') {
+        log('Whisper lỗi: ' + data.msg);
+        showWarn('⚠ ' + data.msg + ' Bạn có thể chuyển lại sang "Nhận dạng: Google".');
+        W.worker.terminate(); W.worker = null;
+      } else if (data.type === 'result') {
+        const job = W.job; W.job = null; W.busy = false;
+        let text = (data.text || '').trim();
+        if (data.err) log('Whisper lỗi khi nhận dạng: ' + data.err);
+        if (text && HALLU.test(text) && text.length < 120) { log('Bỏ câu nghi do Whisper tự bịa: ' + JSON.stringify(text)); text = ''; }
+        if (text && !/^[\s.…\[\]()♪-]*$/.test(text)) { appendFinal(text, job && job.ts); log('result (Whisper): ' + JSON.stringify(text.slice(0, 40))); }
+        whisperPump();
+      }
+    };
+    W.worker.onerror = e => {
+      log('Whisper worker lỗi: ' + (e.message || 'không rõ'));
+      showWarn('⚠ Không tải được Whisper. Lần đầu cần Internet để tải mô hình: kiểm tra mạng, tạm tắt VPN / tiện ích chặn quảng cáo, dùng Chrome/Edge bản mới rồi tải lại trang. Hoặc chuyển lại "Nhận dạng: Google".');
+    };
+    const device = navigator.gpu && model.includes('base') ? 'webgpu' : 'wasm';
+    log('Đang tải Whisper ' + model.split('-').pop() + ' (' + device + ')…');
+    W.worker.postMessage({ type: 'load', model, device, language: whisperLang() });
+  }
+
+  function whisperFeed(samples) {
+    if (!W.len) W.start = elapsed;
+    W.buf.push(samples); W.len += samples.length;
+    let sum = 0; for (const v of samples) sum += v * v;
+    const db = 10 * Math.log10(sum / samples.length + 1e-12);
+    if (db > Math.max(gateDb(), -50)) { W.speech += samples.length; W.silence = 0; } else W.silence += samples.length;
+    const dur = W.len / 16000;
+    if (!W.speech && dur >= 2) { W.buf = []; W.len = 0; W.silence = 0; return; } // drop leading silence
+    if ((dur >= 4 && W.silence / 16000 >= 0.6) || dur >= 15) whisperFlush();
+  }
+  function whisperFlush() {
+    if (!W.len) return;
+    const hasSpeech = W.speech / 16000 >= 0.4;
+    if (hasSpeech) {
+      const audio = new Float32Array(W.len); let o = 0;
+      for (const b of W.buf) { audio.set(b, o); o += b.length; }
+      W.queue.push({ audio, ts: W.start });
+    }
+    W.buf = []; W.len = 0; W.speech = 0; W.silence = 0;
+    whisperPump();
+  }
+  function whisperPump() {
+    if (W.ready && !W.busy && W.queue.length) {
+      W.job = W.queue.shift(); W.busy = true;
+      W.worker.postMessage({ type: 'transcribe', audio: W.job.audio }, [W.job.audio.buffer]);
+    }
+    const n = W.queue.length + (W.busy ? 1 : 0);
+    els.interim.textContent = engine() === 'whisper' && (n || (!W.ready && W.worker))
+      ? (W.ready ? `⏳ Whisper đang chuyển ${n} đoạn thành chữ…` : `⏳ Đang chờ tải mô hình… (${n} đoạn đã ghi, sẽ chuyển thành chữ sau)`)
+      : '';
+  }
+
+  function applyEngineUI() {
+    const w = engine() === 'whisper';
+    els.wmodel.style.display = w ? '' : 'none';
+    $('simple').closest('label').style.display = w ? 'none' : '';
+    try { localStorage.setItem('engine', els.engine.value); localStorage.setItem('wmodel', els.wmodel.value); } catch {}
+    if (w) {
+      els.start.disabled = false; // works even where Google's recognizer is missing
+      els.hint.innerHTML = '🧠 Whisper chạy ngay trên máy bạn, không cần dịch vụ Google. Lần đầu sẽ tải mô hình (cần mạng); chữ hiện sau mỗi câu, chậm vài giây. ' +
+        (navigator.gpu ? '' : 'Máy/trình duyệt này không có WebGPU nên sẽ chạy bằng CPU – nên chọn bản <b>base</b>.');
+    } else {
+      if (!SR) els.start.disabled = true;
+      updateHint();
+    }
+  }
+  els.engine.addEventListener('change', applyEngineUI);
+  els.wmodel.addEventListener('change', applyEngineUI);
+  els.lang.addEventListener('change', () => { if (W.worker) W.worker.postMessage({ type: 'language', language: whisperLang() }); });
 
   // ---------- Backup audio recording ----------
   function startAudio(src) {
@@ -667,6 +802,13 @@
   try { const g = localStorage.getItem('gate'); if (g !== null) els.gate.value = g; } catch {}
   drawThreshold(); listMics(); updateHint();
   try { $('simple').checked = localStorage.getItem('simple') === '1'; } catch {}
+  try {
+    const e = localStorage.getItem('engine'), m = localStorage.getItem('wmodel');
+    if (e) els.engine.value = e; if (m) els.wmodel.value = m;
+    if (!SR && !e) els.engine.value = 'whisper';
+    if (!navigator.gpu && !m) els.wmodel.value = 'onnx-community/whisper-base';
+  } catch {}
+  applyEngineUI();
   $('simple').addEventListener('change', () => { try { localStorage.setItem('simple', $('simple').checked ? '1' : '0'); } catch {} });
   if (!navigator.mediaDevices?.getDisplayMedia) els.source.querySelector('[value=tab]').disabled = true; // phones
   if (isMobile) {

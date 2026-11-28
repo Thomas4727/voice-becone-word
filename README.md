@@ -10,6 +10,10 @@ Web nhỏ giúp ghi lại lời giảng viên thành văn bản **theo thời gi
 - Xuất file **.txt**, **Word (.doc)**, sao chép nhanh.
 - **Ghi âm dự phòng** (.webm) để nghe lại những đoạn máy nhận sai.
 - Giữ màn hình sáng khi đang ghi.
+- **Hai bộ nhận dạng**: *Google* (nhanh, chữ hiện ngay, cần mạng) hoặc *Whisper* (chạy ngay trên máy bằng
+  [transformers.js](https://github.com/huggingface/transformers.js), không cần dịch vụ Google; lần đầu tải mô hình
+  ~80–250 MB, sau đó trình duyệt lưu lại; chữ hiện sau mỗi câu).
+- Nguồn âm thanh: micro hoặc âm thanh của một tab (YouTube…); lọc tiếng ồn, bỏ qua tiếng nhỏ, thử micro, ô chẩn đoán.
 
 ## Cách dùng
 1. Mở `index.html` bằng **Google Chrome** hoặc **Microsoft Edge** (cần Internet).
