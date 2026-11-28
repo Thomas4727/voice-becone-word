@@ -168,6 +168,7 @@
   // Chrome 135+ can recognise speech from a given (filtered) audio track; older browsers always use the default mic.
   const chromeMajor = +((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || 0);
   let useTrack = chromeMajor >= 135;
+  try { if (localStorage.getItem('directMic') === '1') useTrack = false; } catch {}
 
   // ---------- State ----------
   let lectures = load();
@@ -176,7 +177,7 @@
   let state = 'idle';          // idle | recording | paused
   let elapsed = 0, tickStart = 0, timerId = null;
   let wakeLock = null, mediaRec = null, audioChunks = [], audioUrl = null, stream = null;
-  let lastFinalAt = 0;
+  let lastFinalAt = 0, lastResultAt = 0, loudMs = 0, networkErrors = 0;
 
   function load() { try { return JSON.parse(localStorage.getItem(STORE)) || []; } catch { return []; } }
   function persist() {
@@ -284,7 +285,11 @@
   function buildRecognizer() {
     const r = new SR();
     r.lang = els.lang.value; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
+    r.onaudiostart = () => { if (state === 'recording') setStatus('Đang nghe…'); };
+    r.onspeechstart = () => { if (state === 'recording') setStatus('Đang nhận giọng nói…'); };
     r.onresult = e => {
+      lastResultAt = performance.now(); loudMs = 0;
+      if (state === 'recording') setStatus('Đang ghi…');
       let interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const res = e.results[i];
@@ -295,13 +300,22 @@
     };
     r.onerror = e => {
       if (e.error === 'no-speech' || e.error === 'aborted') return;
-      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      if (e.error === 'not-allowed') {
         showWarn('Trình duyệt chưa được cấp quyền micro. Bấm biểu tượng 🔒 trên thanh địa chỉ → cho phép Micro, rồi thử lại.');
         stop();
+      } else if (e.error === 'service-not-allowed') {
+        showWarn('Trình duyệt này chặn dịch vụ nhận dạng giọng nói (thường gặp ở Brave, Opera, Cốc Cốc). Hãy mở trang bằng <b>Google Chrome</b> hoặc <b>Microsoft Edge</b>.');
+        stop();
       } else if (e.error === 'network') {
-        setStatus('Mất mạng – đang thử lại…');
+        networkErrors++; loudMs = 0; // no text because of the network, not because of the filter
+        setStatus('Không kết nối được dịch vụ nhận dạng – đang thử lại…');
+        if (networkErrors >= 3) showWarn('⚠ Không kết nối được máy chủ nhận dạng giọng nói. Kiểm tra Internet (Wi-Fi trường đôi khi chặn), hoặc thử bằng <b>Google Chrome</b> / <b>Microsoft Edge</b> – trình duyệt Brave, Opera, Cốc Cốc thường không hỗ trợ.');
+      } else if (e.error === 'audio-capture') {
+        setStatus('Không lấy được âm thanh từ micro');
+        if (useTrack) switchToDirectMic();
       } else {
         setStatus('Lỗi: ' + e.error);
+        if (useTrack && (e.error === 'bad-grammar' || e.error === 'language-not-supported')) switchToDirectMic();
       }
     };
     // Chrome stops recognition after silence / ~60s; restart automatically while recording.
@@ -321,7 +335,7 @@
     if (state === 'idle') await startPipeline();
     rec = buildRecognizer();
     startRec(rec);
-    state = 'recording'; lastFinalAt = 0;
+    state = 'recording'; lastFinalAt = 0; loudMs = 0; networkErrors = 0; lastResultAt = performance.now();
     tickStart = performance.now(); timerId = setInterval(tick, 500);
     if (mediaRec && mediaRec.state === 'paused') mediaRec.resume();
     requestWakeLock(); setUI();
@@ -377,8 +391,16 @@
       else console.warn(err);
     }
   }
+  function switchToDirectMic() {
+    if (!useTrack) return;
+    useTrack = false; loudMs = 0;
+    try { localStorage.setItem('directMic', '1'); } catch {}
+    updateHint('ℹ Trình duyệt của bạn không nhận dạng được từ âm thanh đã lọc, nên web đã chuyển sang <b>nghe trực tiếp từ micro mặc định</b>. Bộ lọc vẫn áp cho file ghi âm. Để giảm tiếng ồn, hãy ngồi gần giảng viên hoặc dùng micro cài áo.');
+    if (rec && state === 'recording') { try { rec.abort(); } catch {} } // onend restarts it without the track
+  }
   function updateHint(extra) {
-    if (!useTrack) els.hint.innerHTML = '⚠ Trình duyệt này chỉ nhận dạng từ <b>micro mặc định</b> và chưa áp được bộ lọc cho phần chữ (bộ lọc vẫn áp cho file ghi âm). Hãy cập nhật Chrome/Edge lên bản mới nhất.';
+    if (!useTrack && chromeMajor >= 135) els.hint.innerHTML = 'ℹ Đang nhận dạng <b>trực tiếp từ micro mặc định</b> (trình duyệt của bạn không nhận dạng được từ âm thanh đã lọc). Bộ lọc chỉ áp cho file ghi âm.';
+    else if (!useTrack) els.hint.innerHTML = '⚠ Trình duyệt này chỉ nhận dạng từ <b>micro mặc định</b> và chưa áp được bộ lọc cho phần chữ (bộ lọc vẫn áp cho file ghi âm). Hãy cập nhật Chrome/Edge lên bản mới nhất.';
     if (extra) els.hint.innerHTML = extra;
   }
 
@@ -427,6 +449,10 @@
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-9);
       const now = performance.now();
       if (db >= gateDb()) gateOpenUntil = now + 700;
+      // Watchdog: if clear speech is reaching the filter but the recognizer returns nothing,
+      // this browser can't recognise from the filtered track -> fall back to the mic directly.
+      if (useTrack && state === 'recording' && db >= Math.max(gateDb(), -45)) loudMs += 50;
+      if (useTrack && state === 'recording' && loudMs > 4000 && now - lastResultAt > 6000) switchToDirectMic();
       const open = now < gateOpenUntil;
       gateGain.gain.setTargetAtTime(open ? 1 : 0, ctx.currentTime, open ? 0.01 : 0.08);
       els.bar.style.width = Math.max(0, Math.min(100, (db - MIN_DB) / -MIN_DB * 100)) + '%';
