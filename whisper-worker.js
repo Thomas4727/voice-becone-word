@@ -8,10 +8,11 @@ let asr = null;
 let language = 'vietnamese';
 const post = msg => self.postMessage(msg);
 
-async function load(model, device) {
-  // WebGPU: full-precision encoder + 4-bit decoder (fast on GPU). CPU (wasm): 8-bit everywhere (small download).
-  const dtype = device === 'webgpu'
-    ? { encoder_model: 'fp32', decoder_model_merged: 'q4' }
+async function load(model, device, large) {
+  // large-v3-turbo: 4-bit everywhere to keep the download ~0.5 GB (GPU only).
+  // Small models on WebGPU: full-precision encoder + 4-bit decoder. CPU (wasm): 8-bit everywhere.
+  const dtype = large ? { encoder_model: 'q4', decoder_model_merged: 'q4' }
+    : device === 'webgpu' ? { encoder_model: 'fp32', decoder_model_merged: 'q4' }
     : { encoder_model: 'q8', decoder_model_merged: 'q8' };
   asr = await pipeline('automatic-speech-recognition', model, {
     device, dtype, progress_callback: p => post({ type: 'progress', p }),
@@ -23,10 +24,10 @@ async function load(model, device) {
 self.onmessage = async ({ data }) => {
   if (data.type === 'load') {
     language = data.language || language;
-    const devices = data.device === 'webgpu' ? ['webgpu', 'wasm'] : ['wasm'];
+    const devices = data.large ? ['webgpu'] : data.device === 'webgpu' ? ['webgpu', 'wasm'] : ['wasm'];
     for (const device of devices) {
       try {
-        await load(data.model, device);
+        await load(data.model, device, data.large);
         post({ type: 'ready', device });
         return;
       } catch (err) {

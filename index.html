@@ -106,12 +106,25 @@
         </select>
         <select id="engine" title="Bộ chuyển giọng nói thành chữ">
           <option value="google">Nhận dạng: Google (nhanh, cần mạng)</option>
-          <option value="whisper">Nhận dạng: Whisper (chạy trên máy)</option>
+          <option value="groq">Nhận dạng: Groq Whisper large – chính xác nhất (miễn phí, cần mạng)</option>
+          <option value="whisper">Nhận dạng: Whisper chạy trên máy (không cần mạng)</option>
         </select>
         <select id="wmodel" title="Mô hình Whisper" style="display:none">
           <option value="onnx-community/whisper-base">Whisper base – nhẹ (~80–150 MB), nhanh</option>
           <option value="onnx-community/whisper-small">Whisper small – chính xác hơn (~250 MB), cần máy mạnh</option>
+          <option value="onnx-community/whisper-large-v3-turbo">Whisper large-v3-turbo – chính xác nhất (~0,5–1 GB), cần card đồ họa</option>
         </select>
+      </div>
+      <div class="row" id="groqRow" style="display:none;margin-top:8px">
+        <input type="password" id="groqKey" placeholder="Dán Groq API key (gsk_...)" autocomplete="off" spellcheck="false" style="flex:1 1 220px">
+        <a href="https://console.groq.com/keys" target="_blank" rel="noopener" style="font-size:.9rem">🔑 Lấy key miễn phí</a>
+        <select id="groqModel" title="Mô hình trên Groq">
+          <option value="whisper-large-v3">large-v3 (chính xác nhất)</option>
+          <option value="whisper-large-v3-turbo">large-v3-turbo (nhanh hơn)</option>
+        </select>
+      </div>
+      <div class="row" id="kwRow" style="display:none;margin-top:8px">
+        <input type="text" id="keywords" placeholder="Từ khóa môn học, cách nhau bằng dấu phẩy (VD: NPV, IRR, ROE, lãi suất chiết khấu, trái phiếu)" style="flex:1 1 300px" title="Giúp Whisper viết đúng thuật ngữ, tên riêng">
       </div>
 
       <div class="row controls">
@@ -181,7 +194,7 @@
     title: $('title'), lang: $('lang'), start: $('btnStart'), pause: $('btnPause'), stop: $('btnStop'),
     transcript: $('transcript'), interim: $('interim'), dot: $('dot'), status: $('statusText'),
     timer: $('timer'), words: $('wordCount'), save: $('saveState'), list: $('list'), recAudio: $('recAudio'),
-    audioBtn: $('btnAudio'), engine: $('engine'), wmodel: $('wmodel'), source: $('source'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
+    audioBtn: $('btnAudio'), engine: $('engine'), groqKey: $('groqKey'), groqModel: $('groqModel'), keywords: $('keywords'), wmodel: $('wmodel'), source: $('source'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
   };
   // Chrome 135+ can recognise speech from a given (filtered) audio track; older browsers always use the default mic.
   const chromeMajor = +((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || 0);
@@ -363,7 +376,7 @@
   }
 
   async function start() {
-    const whisper = engine() === 'whisper';
+    const whisper = engine() !== 'google';
     if (!SR && !whisper) return;
     if (!current) newLecture();
     clearPlaceholder();
@@ -371,9 +384,13 @@
     const simple = !whisper && $('simple').checked && els.source.value !== 'tab';
     if (simple) { tabMode = false; log('Chế độ đơn giản: không mở micro riêng, chỉ bộ nhận dạng dùng micro'); }
     if (state === 'idle' && (!isMobile || whisper) && !simple && (await startPipeline()) === false) return;
+    if (engine() === 'groq' && !els.groqKey.value.trim()) {
+      showWarn('🔑 Hãy dán <b>Groq API key</b> vào ô bên trên trước (bấm "Lấy key miễn phí": đăng nhập bằng Google → Create API Key → sao chép). Key chỉ lưu trong trình duyệt của bạn.');
+      return;
+    }
     if (whisper) {
       if (state === 'idle' && !ctx) { showWarn('⚠ Whisper cần mở được micro (hoặc tab). Hãy bấm "🎤 Thử micro" để kiểm tra.'); return; }
-      rec = null; whisperLoad();
+      rec = null; if (engine() === 'whisper') whisperLoad(); else { W.ready = true; whisperPump(); }
     } else {
       rec = buildRecognizer();
       startRec(rec);
@@ -392,7 +409,7 @@
   function stop() {
     const was = state; state = 'idle';
     if (rec) { rec.onend = null; try { rec.stop(); } catch {} }
-    if (engine() === 'whisper') whisperFlush();
+    if (engine() !== 'google') whisperFlush();
     else if (els.interim.textContent) { appendFinal(els.interim.textContent); els.interim.textContent = ''; }
     if (was === 'recording') tick();
     clearInterval(timerId); stopPipeline(); releaseWakeLock(); setUI(); saveCurrent();
@@ -588,7 +605,7 @@
       els.bar.classList.toggle('gated', !open);
     }, 50);
 
-    if (engine() === 'whisper') {
+    if (engine() !== 'google') {
       // Tap the filtered/gated audio, downsample to 16 kHz and cut it into phrases for Whisper.
       const sp = ctx.createScriptProcessor(4096, 1, 1), mute = ctx.createGain(); mute.gain.value = 0;
       gateGain.connect(sp); sp.connect(mute); mute.connect(ctx.destination);
@@ -651,10 +668,8 @@
         W.worker.terminate(); W.worker = null;
       } else if (data.type === 'result') {
         const job = W.job; W.job = null; W.busy = false;
-        let text = (data.text || '').trim();
         if (data.err) log('Whisper lỗi khi nhận dạng: ' + data.err);
-        if (text && HALLU.test(text) && text.length < 120) { log('Bỏ câu nghi do Whisper tự bịa: ' + JSON.stringify(text)); text = ''; }
-        if (text && !/^[\s.…\[\]()♪-]*$/.test(text)) { appendFinal(text, job && job.ts); log('result (Whisper): ' + JSON.stringify(text.slice(0, 40))); }
+        handleText(data.text, job, 'Whisper');
         whisperPump();
       }
     };
@@ -662,9 +677,14 @@
       log('Whisper worker lỗi: ' + (e.message || 'không rõ'));
       showWarn('⚠ Không tải được Whisper. Lần đầu cần Internet để tải mô hình: kiểm tra mạng, tạm tắt VPN / tiện ích chặn quảng cáo, dùng Chrome/Edge bản mới rồi tải lại trang. Hoặc chuyển lại "Nhận dạng: Google".');
     };
-    const device = navigator.gpu && model.includes('base') ? 'webgpu' : 'wasm';
-    log('Đang tải Whisper ' + model.split('-').pop() + ' (' + device + ')…');
-    W.worker.postMessage({ type: 'load', model, device, language: whisperLang() });
+    const large = model.includes('large');
+    if (large && !navigator.gpu) {
+      showWarn('⚠ Whisper large cần trình duyệt có <b>WebGPU</b> (Chrome/Edge bản mới trên máy có card đồ họa). Hãy chọn bản <b>small</b>/<b>base</b>, hoặc dùng "Groq".');
+      W.worker.terminate(); W.worker = null; return;
+    }
+    const device = navigator.gpu && !model.includes('small') ? 'webgpu' : 'wasm';
+    log('Đang tải Whisper ' + model.split('whisper-').pop() + ' (' + device + ')…');
+    W.worker.postMessage({ type: 'load', model, device, large, language: whisperLang() });
   }
 
   function whisperFeed(samples) {
@@ -675,7 +695,8 @@
     if (db > Math.max(gateDb(), -50)) { W.speech += samples.length; W.silence = 0; } else W.silence += samples.length;
     const dur = W.len / 16000;
     if (!W.speech && dur >= 2) { W.buf = []; W.len = 0; W.silence = 0; return; } // drop leading silence
-    if ((dur >= 4 && W.silence / 16000 >= 0.6) || dur >= 15) whisperFlush();
+    const [minS, maxS] = engine() === 'groq' ? [6, 25] : [4, 18];
+    if ((dur >= minS && W.silence / 16000 >= 0.6) || dur >= maxS) whisperFlush();
   }
   function whisperFlush() {
     if (!W.len) return;
@@ -689,22 +710,29 @@
     whisperPump();
   }
   function whisperPump() {
-    if (W.ready && !W.busy && W.queue.length) {
+    const cloud = engine() === 'groq';
+    if (!W.busy && W.queue.length && (cloud || (W.ready && W.worker))) {
       W.job = W.queue.shift(); W.busy = true;
-      W.worker.postMessage({ type: 'transcribe', audio: W.job.audio }, [W.job.audio.buffer]);
+      if (cloud) groqTranscribe(W.job);
+      else W.worker.postMessage({ type: 'transcribe', audio: W.job.audio, prompt: buildPrompt() });
     }
     const n = W.queue.length + (W.busy ? 1 : 0);
-    els.interim.textContent = engine() === 'whisper' && (n || (!W.ready && W.worker))
-      ? (W.ready ? `⏳ Whisper đang chuyển ${n} đoạn thành chữ…` : `⏳ Đang chờ tải mô hình… (${n} đoạn đã ghi, sẽ chuyển thành chữ sau)`)
+    els.interim.textContent = engine() !== 'google' && (n || (!cloud && !W.ready && W.worker))
+      ? (cloud || W.ready ? `⏳ Đang chuyển ${n} đoạn thành chữ…` : `⏳ Đang chờ tải mô hình… (${n} đoạn đã ghi, sẽ chuyển thành chữ sau)`)
       : '';
   }
 
   function applyEngineUI() {
-    const w = engine() === 'whisper';
+    const w = engine() === 'whisper', g = engine() === 'groq';
     els.wmodel.style.display = w ? '' : 'none';
-    $('simple').closest('label').style.display = w ? 'none' : '';
+    $('groqRow').style.display = g ? '' : 'none';
+    $('kwRow').style.display = g ? '' : 'none'; // local transformers.js build ignores prompts
+    $('simple').closest('label').style.display = w || g ? 'none' : '';
     try { localStorage.setItem('engine', els.engine.value); localStorage.setItem('wmodel', els.wmodel.value); } catch {}
-    if (w) {
+    if (g) {
+      els.start.disabled = false;
+      els.hint.innerHTML = '☁ Groq chạy Whisper <b>large-v3</b> trên máy chủ: chính xác nhất, chữ hiện sau mỗi câu (vài giây). Miễn phí khoảng 8 giờ âm thanh/ngày. Âm thanh được gửi tới Groq để nhận dạng.';
+    } else if (w) {
       els.start.disabled = false; // works even where Google's recognizer is missing
       els.hint.innerHTML = '🧠 Whisper chạy ngay trên máy bạn, không cần dịch vụ Google. Lần đầu sẽ tải mô hình (cần mạng); chữ hiện sau mỗi câu, chậm vài giây. ' +
         (navigator.gpu ? '' : 'Máy/trình duyệt này không có WebGPU nên sẽ chạy bằng CPU – nên chọn bản <b>base</b>.');
@@ -716,6 +744,66 @@
   els.engine.addEventListener('change', applyEngineUI);
   els.wmodel.addEventListener('change', applyEngineUI);
   els.lang.addEventListener('change', () => { if (W.worker) W.worker.postMessage({ type: 'language', language: whisperLang() }); });
+
+  // ---------- Shared: prompt + text cleanup ----------
+  // Whisper uses the prompt as "previous text": subject keywords + the last sentence help it spell terms right.
+  function buildPrompt() {
+    const kw = els.keywords.value.trim();
+    const prev = plainText().replace(/\[\d\d:\d\d:\d\d\]/g, '').replace(/\s+/g, ' ').trim().slice(-200);
+    const head = els.lang.value.startsWith('vi') ? 'Bài giảng đại học bằng tiếng Việt, có dấu câu đầy đủ.' : 'University lecture.';
+    return (head + (kw ? ' Thuật ngữ: ' + kw + '.' : '') + (prev ? ' ' + prev : '')).slice(-600);
+  }
+  function handleText(raw, job, src) {
+    let text = (raw || '').trim();
+    if (text && HALLU.test(text) && text.length < 120) { log('Bỏ câu nghi do ' + src + ' tự bịa: ' + JSON.stringify(text)); text = ''; }
+    if (text && !/^[\s.…\[\]()♪-]*$/.test(text)) { appendFinal(text, job && job.ts); log('result (' + src + '): ' + JSON.stringify(text.slice(0, 40))); }
+  }
+
+  // ---------- Groq (cloud Whisper large-v3, free tier) ----------
+  function wavBlob(samples) {
+    const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
+    const w = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+    w(0, 'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true);
+    v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, samples.length * 2, true);
+    for (let i = 0; i < samples.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, samples[i])) * 0x7fff, true);
+    return new Blob([buf], { type: 'audio/wav' });
+  }
+  async function groqTranscribe(job, attempt = 1) {
+    const done = text => { W.job = null; W.busy = false; if (text !== undefined) handleText(text, job, 'Groq'); whisperPump(); };
+    const fd = new FormData();
+    fd.append('file', wavBlob(job.audio), 'chunk.wav');
+    fd.append('model', els.groqModel.value);
+    fd.append('language', els.lang.value.slice(0, 2));
+    fd.append('temperature', '0');
+    fd.append('response_format', 'json');
+    fd.append('prompt', buildPrompt().slice(-400));
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + els.groqKey.value.trim() }, body: fd,
+      });
+      if (r.ok) { const j = await r.json(); $('warn').style.display = 'none'; return done(j.text); }
+      const body = await r.text().catch(() => '');
+      log('Groq lỗi HTTP ' + r.status + ': ' + body.slice(0, 120));
+      if (r.status === 401) { showWarn('🔑 Groq API key không đúng hoặc đã bị xóa. Hãy tạo key mới tại console.groq.com/keys và dán lại.'); W.queue.unshift(job); W.job = null; W.busy = false; return; }
+      if (r.status === 429 || r.status >= 500) {
+        const wait = Math.min(60, +(r.headers.get('retry-after') || 0) || attempt * 5);
+        setStatus('Groq bận / hết lượt miễn phí tạm thời – thử lại sau ' + wait + 's');
+        if (r.status === 429 && attempt >= 3) showWarn('⏳ Đã chạm giới hạn miễn phí của Groq. Âm thanh vẫn được giữ lại và sẽ được chuyển thành chữ khi hết giới hạn; hoặc chuyển sang "Whisper chạy trên máy".');
+        return setTimeout(() => groqTranscribe(job, attempt + 1), wait * 1000);
+      }
+      done(''); // other errors (e.g. 400): skip this chunk
+    } catch (err) {
+      log('Groq: không kết nối được (' + err.message + ')');
+      if (attempt <= 5) { setStatus('Mất mạng – đang thử gửi lại…'); return setTimeout(() => groqTranscribe(job, attempt + 1), attempt * 3000); }
+      showWarn('⚠ Không kết nối được Groq. Kiểm tra Internet; đoạn âm thanh này đã bỏ qua (vẫn có trong file ghi âm dự phòng).');
+      done('');
+    }
+  }
+  ['groqKey', 'groqModel', 'keywords'].forEach(id => {
+    try { const v = localStorage.getItem(id); if (v) $(id).value = v; } catch {}
+    $(id).addEventListener('change', () => { try { localStorage.setItem(id, $(id).value.trim()); } catch {} if (id === 'groqKey') { $('warn').style.display = 'none'; whisperPump(); } });
+  });
 
   // ---------- Backup audio recording ----------
   function startAudio(src) {
