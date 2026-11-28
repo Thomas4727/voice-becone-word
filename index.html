@@ -124,6 +124,7 @@
         <select id="mic" title="Chọn micro (VD: micro cài áo, tai nghe Bluetooth)"><option value="">Mặc định</option></select>
         <label class="chk" title="Dùng bộ lọc của trình duyệt + chỉ giữ dải tần giọng nói"><input type="checkbox" id="denoise" checked> Lọc tiếng ồn</label>
         <label class="chk" title="Âm thanh nhỏ hơn vạch đỏ sẽ bị bỏ qua (tiếng nói chuyện xa, tiếng xì xào)">Bỏ qua tiếng nhỏ: <input type="range" id="gate" min="0" max="60" value="0"></label>
+        <label class="chk" title="Không dùng bộ lọc / ghi âm / đo âm lượng – chỉ để bộ nhận dạng của Chrome dùng micro. Bật nếu không ra chữ."><input type="checkbox" id="simple"> Chế độ đơn giản</label>
         <button id="btnTest" title="Kiểm tra micro có nghe thấy không">🎤 Thử micro</button>
         <div class="meter" title="Mức âm lượng hiện tại; vạch đỏ là ngưỡng bỏ qua"><div class="bar" id="bar"></div><div class="th" id="th"></div></div>
         <div class="hint" id="audioHint">Kéo thanh "Bỏ qua tiếng nhỏ" sao cho vạch đỏ nằm <b>trên</b> mức tiếng xì xào nhưng <b>dưới</b> mức giọng giảng viên.</div>
@@ -357,7 +358,9 @@
     if (!current) newLecture();
     clearPlaceholder();
     if (!els.title.value.trim()) els.title.value = 'Bài giảng ' + new Date().toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' });
-    if (state === 'idle' && !isMobile && (await startPipeline()) === false) return;
+    const simple = $('simple').checked && els.source.value !== 'tab';
+    if (simple) { tabMode = false; log('Chế độ đơn giản: không mở micro riêng, chỉ bộ nhận dạng dùng micro'); }
+    if (state === 'idle' && !isMobile && !simple && (await startPipeline()) === false) return;
     rec = buildRecognizer();
     startRec(rec);
     state = 'recording'; lastFinalAt = 0; loudMs = 0; networkErrors = 0; lastResultAt = performance.now();
@@ -391,7 +394,7 @@
     els.stop.disabled = state === 'idle';
     els.lang.disabled = state !== 'idle'; els.recAudio.disabled = state !== 'idle';
     els.mic.disabled = state !== 'idle' || els.source.value === 'tab'; els.denoise.disabled = state !== 'idle';
-    els.source.disabled = state !== 'idle'; $('btnTest').disabled = state !== 'idle' || testing;
+    els.source.disabled = state !== 'idle'; $('simple').disabled = state !== 'idle'; $('btnTest').disabled = state !== 'idle' || testing;
     [els.source, els.mic, els.denoise, els.gate, els.recAudio].forEach(e => { if (e.dataset.mobileOff) e.disabled = true; });
     els.dot.className = 'dot' + (state === 'recording' ? ' on' : state === 'paused' ? ' paused' : '');
     setStatus({ idle: 'Sẵn sàng', recording: 'Đang ghi…', paused: 'Tạm dừng' }[state]);
@@ -663,6 +666,8 @@
   }
   try { const g = localStorage.getItem('gate'); if (g !== null) els.gate.value = g; } catch {}
   drawThreshold(); listMics(); updateHint();
+  try { $('simple').checked = localStorage.getItem('simple') === '1'; } catch {}
+  $('simple').addEventListener('change', () => { try { localStorage.setItem('simple', $('simple').checked ? '1' : '0'); } catch {} });
   if (!navigator.mediaDevices?.getDisplayMedia) els.source.querySelector('[value=tab]').disabled = true; // phones
   if (isMobile) {
     [els.source, els.mic, els.denoise, els.gate, els.recAudio].forEach(e => { e.disabled = true; e.dataset.mobileOff = '1'; });
