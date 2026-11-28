@@ -113,7 +113,12 @@
       </div>
 
       <div class="row audio-row">
-        <span>🎧 Micro:</span>
+        <span>🔈 Nguồn:</span>
+        <select id="source" title="Lấy âm thanh từ đâu">
+          <option value="mic">Micro (lớp học)</option>
+          <option value="tab">Tab / video đang phát (YouTube…)</option>
+        </select>
+        <span id="micLabel">🎧 Micro:</span>
         <select id="mic" title="Chọn micro (VD: micro cài áo, tai nghe Bluetooth)"><option value="">Mặc định</option></select>
         <label class="chk" title="Dùng bộ lọc của trình duyệt + chỉ giữ dải tần giọng nói"><input type="checkbox" id="denoise" checked> Lọc tiếng ồn</label>
         <label class="chk" title="Âm thanh nhỏ hơn vạch đỏ sẽ bị bỏ qua (tiếng nói chuyện xa, tiếng xì xào)">Bỏ qua tiếng nhỏ: <input type="range" id="gate" min="0" max="60" value="0"></label>
@@ -163,7 +168,7 @@
     title: $('title'), lang: $('lang'), start: $('btnStart'), pause: $('btnPause'), stop: $('btnStop'),
     transcript: $('transcript'), interim: $('interim'), dot: $('dot'), status: $('statusText'),
     timer: $('timer'), words: $('wordCount'), save: $('saveState'), list: $('list'), recAudio: $('recAudio'),
-    audioBtn: $('btnAudio'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
+    audioBtn: $('btnAudio'), source: $('source'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
   };
   // Chrome 135+ can recognise speech from a given (filtered) audio track; older browsers always use the default mic.
   const chromeMajor = +((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || 0);
@@ -332,7 +337,7 @@
     if (!current) newLecture();
     clearPlaceholder();
     if (!els.title.value.trim()) els.title.value = 'Bài giảng ' + new Date().toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' });
-    if (state === 'idle') await startPipeline();
+    if (state === 'idle' && (await startPipeline()) === false) return;
     rec = buildRecognizer();
     startRec(rec);
     state = 'recording'; lastFinalAt = 0; loudMs = 0; networkErrors = 0; lastResultAt = performance.now();
@@ -365,7 +370,8 @@
     els.pause.disabled = state !== 'recording';
     els.stop.disabled = state === 'idle';
     els.lang.disabled = state !== 'idle'; els.recAudio.disabled = state !== 'idle';
-    els.mic.disabled = state !== 'idle'; els.denoise.disabled = state !== 'idle';
+    els.mic.disabled = state !== 'idle' || els.source.value === 'tab'; els.denoise.disabled = state !== 'idle';
+    els.source.disabled = state !== 'idle';
     els.dot.className = 'dot' + (state === 'recording' ? ' on' : state === 'paused' ? ' paused' : '');
     setStatus({ idle: 'Sẵn sàng', recording: 'Đang ghi…', paused: 'Tạm dừng' }[state]);
   }
@@ -385,14 +391,19 @@
 
   function startRec(r) {
     try {
-      if (useTrack && procTrack && procTrack.readyState === 'live') r.start(procTrack); else r.start();
+      // Use the filtered track only when something needs it (tab audio, filter, gate, chosen mic); otherwise the plain mic path is the most reliable.
+      const viaTrack = tabMode || (useTrack && (els.denoise.checked || +els.gate.value > 0 || els.mic.value));
+      if (viaTrack && procTrack && procTrack.readyState === 'live') r.start(procTrack); else r.start();
     } catch (err) {
-      if (err.name === 'TypeError' && useTrack) { useTrack = false; updateHint(); try { r.start(); } catch {} }
+      if (err.name === 'TypeError' && tabMode) {
+        showWarn('⚠ Trình duyệt này chưa nhận dạng được âm thanh từ tab. Hãy cập nhật <b>Chrome/Edge</b> lên bản mới nhất, hoặc chọn nguồn "Micro" và mở loa ngoài.');
+        stop();
+      } else if (err.name === 'TypeError' && useTrack) { useTrack = false; updateHint(); try { r.start(); } catch {} }
       else console.warn(err);
     }
   }
   function switchToDirectMic() {
-    if (!useTrack) return;
+    if (!useTrack || tabMode) return;
     useTrack = false; loudMs = 0;
     try { localStorage.setItem('directMic', '1'); } catch {}
     updateHint('ℹ Trình duyệt của bạn không nhận dạng được từ âm thanh đã lọc, nên web đã chuyển sang <b>nghe trực tiếp từ micro mặc định</b>. Bộ lọc vẫn áp cho file ghi âm. Để giảm tiếng ồn, hãy ngồi gần giảng viên hoặc dùng micro cài áo.');
@@ -415,20 +426,43 @@
   }
   navigator.mediaDevices?.addEventListener?.('devicechange', listMics);
 
+  let tabMode = false;
   async function startPipeline() {
     const filter = els.denoise.checked;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: {
-        deviceId: els.mic.value ? { exact: els.mic.value } : undefined,
-        echoCancellation: filter, noiseSuppression: filter, autoGainControl: true, channelCount: 1,
-      } });
-    } catch (err) {
-      console.warn('Mic unavailable', err); stream = null; procTrack = null; return;
+    tabMode = els.source.value === 'tab';
+    if (tabMode) {
+      // Capture audio straight from a tab/screen (e.g. a YouTube video) instead of the microphone.
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+          preferCurrentTab: false, selfBrowserSurface: 'exclude', systemAudio: 'include',
+        });
+      } catch (err) {
+        toast('Đã hủy chọn tab'); stream = null; return false;
+      }
+      if (!stream.getAudioTracks().length) {
+        stream.getTracks().forEach(t => t.stop()); stream = null;
+        showWarn('⚠ Không có âm thanh được chia sẻ. Khi chọn, hãy vào thẻ <b>"Thẻ Chrome" (Chrome Tab)</b>, chọn tab YouTube và bật <b>"Chia sẻ cả âm thanh của thẻ"</b>.');
+        return false;
+      }
+      $('warn').style.display = 'none';
+      // Stop when the user clicks Chrome's "Stop sharing" bar.
+      stream.getAudioTracks()[0].addEventListener('ended', () => { if (state !== 'idle') stop(); });
+      els.hint.innerHTML = '📺 Đang lấy âm thanh từ tab đã chọn. Cứ để video phát bình thường; có thể đeo tai nghe.';
+    } else {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: {
+          deviceId: els.mic.value ? { exact: els.mic.value } : undefined,
+          echoCancellation: filter, noiseSuppression: filter, autoGainControl: true, channelCount: 1,
+        } });
+      } catch (err) {
+        console.warn('Mic unavailable', err); stream = null; procTrack = null; return;
+      }
+      listMics();
     }
-    listMics();
     ctx = new (window.AudioContext || window.webkitAudioContext)();
     await ctx.resume();
-    let node = ctx.createMediaStreamSource(stream);
+    let node = ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
     if (filter) {
       // Keep only the speech band: cuts hum, fans, footsteps (low) and hiss/clatter (high).
       const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 100;
@@ -451,8 +485,8 @@
       if (db >= gateDb()) gateOpenUntil = now + 700;
       // Watchdog: if clear speech is reaching the filter but the recognizer returns nothing,
       // this browser can't recognise from the filtered track -> fall back to the mic directly.
-      if (useTrack && state === 'recording' && db >= Math.max(gateDb(), -45)) loudMs += 50;
-      if (useTrack && state === 'recording' && loudMs > 4000 && now - lastResultAt > 6000) switchToDirectMic();
+      if (useTrack && state === 'recording' && db >= Math.max(gateDb(), -55)) loudMs += 50;
+      if (useTrack && state === 'recording' && loudMs > 2500 && now - lastResultAt > 5000) switchToDirectMic();
       const open = now < gateOpenUntil;
       gateGain.gain.setTargetAtTime(open ? 1 : 0, ctx.currentTime, open ? 0.01 : 0.08);
       els.bar.style.width = Math.max(0, Math.min(100, (db - MIN_DB) / -MIN_DB * 100)) + '%';
@@ -460,7 +494,7 @@
     }, 50);
 
     if (els.recAudio.checked) startAudio(dest.stream);
-    updateHint();
+    if (!tabMode) updateHint();
   }
   function stopPipeline() {
     clearInterval(meterId); meterId = null;
@@ -549,6 +583,13 @@
   }
   try { const g = localStorage.getItem('gate'); if (g !== null) els.gate.value = g; } catch {}
   drawThreshold(); listMics(); updateHint();
+  if (!navigator.mediaDevices?.getDisplayMedia) els.source.querySelector('[value=tab]').disabled = true; // phones
+  els.source.addEventListener('change', () => {
+    const tab = els.source.value === 'tab';
+    els.mic.disabled = tab; $('micLabel').style.opacity = tab ? .5 : 1;
+    if (tab) els.hint.innerHTML = '📺 Bấm "Bắt đầu ghi" → chọn thẻ <b>Thẻ Chrome</b> → chọn tab YouTube → bật <b>"Chia sẻ cả âm thanh của thẻ"</b> → Chia sẻ.';
+    else { els.hint.innerHTML = 'Kéo thanh "Bỏ qua tiếng nhỏ" sao cho vạch đỏ nằm <b>trên</b> mức tiếng xì xào nhưng <b>dưới</b> mức giọng giảng viên.'; updateHint(); }
+  });
   newLecture();
   if (lectures.length) openLecture(lectures[0].id);
 })();
