@@ -78,6 +78,8 @@
   .meter .bar { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--ok); transition: width .08s; }
   .meter .bar.gated { background: var(--interim); }
   .meter .th { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--rec); left: 0; }
+  details.diag { margin-top: 10px; font-size: .8rem; color: var(--muted); }
+  details.diag pre { margin: 6px 0 0; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; max-height: 180px; overflow-y: auto; white-space: pre-wrap; font-size: .78rem; }
   .hint { color: var(--muted); font-size: .8rem; width: 100%; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
     padding: 8px 16px; border-radius: 8px; opacity: 0; transition: opacity .25s; pointer-events: none; }
@@ -128,6 +130,7 @@
 
       <div id="transcript" contenteditable="true" spellcheck="false"></div>
       <div id="interim"></div>
+      <details class="diag" id="diagBox"><summary>🔧 Chẩn đoán (mở ra và chụp màn hình gửi hỗ trợ nếu không hiện chữ)</summary><pre id="diag"></pre></details>
 
       <div class="meta">
         <span id="wordCount">0 từ</span>
@@ -296,10 +299,14 @@
   function buildRecognizer() {
     const r = new SR();
     r.lang = els.lang.value; r.continuous = !isMobile; // Android repeats text in continuous mode; we auto-restart after each phrase instead r.interimResults = true; r.maxAlternatives = 1;
-    r.onaudiostart = () => { if (state === 'recording') setStatus('Đang nghe…'); };
-    r.onspeechstart = () => { if (state === 'recording') setStatus('Đang nhận giọng nói…'); };
+    r.onstart = () => log('start: bộ nhận dạng đã bật' + (r._viaTrack ? ' (âm thanh đã lọc / tab)' : ' (micro trực tiếp)'));
+    r.onsoundstart = () => log('sound: nghe thấy âm thanh');
+    r.onnomatch = () => log('nomatch: có âm thanh nhưng không nhận ra chữ');
+    r.onaudiostart = () => { log('audio: micro bắt đầu thu'); if (state === 'recording') setStatus('Đang nghe…'); };
+    r.onspeechstart = () => { log('speech: phát hiện giọng nói'); if (state === 'recording') setStatus('Đang nhận giọng nói…'); };
     r.onresult = e => {
       lastResultAt = performance.now(); loudMs = 0;
+      log('result: ' + JSON.stringify(e.results[e.results.length - 1][0].transcript.slice(0, 40)) + (e.results[e.results.length - 1].isFinal ? ' (chốt)' : ''));
       if (state === 'recording') setStatus('Đang ghi…');
       let interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
@@ -310,6 +317,7 @@
       if (interim) els.transcript.scrollTop = els.transcript.scrollHeight;
     };
     r.onerror = e => {
+      log('ERROR: ' + e.error + (e.message ? ' – ' + e.message : '')); r._lastErr = e.error;
       if (e.error === 'no-speech' || e.error === 'aborted') return;
       if (e.error === 'not-allowed') {
         showWarn('Trình duyệt chưa được cấp quyền micro. Bấm biểu tượng 🔒 trên thanh địa chỉ → cho phép Micro, rồi thử lại.');
@@ -334,9 +342,11 @@
     };
     // Chrome stops recognition after silence / ~60s; restart automatically while recording.
     r.onend = () => {
+      log('end: bộ nhận dạng dừng' + (state === 'recording' ? ' → tự bật lại' : ''));
       els.interim.textContent && appendFinal(els.interim.textContent);
       els.interim.textContent = '';
-      if (state === 'recording') setTimeout(() => { if (state === 'recording') startRec(r); }, 250);
+      const wait = r._lastErr === 'network' ? 2000 : 250; r._lastErr = null; // back off on network errors
+      if (state === 'recording') setTimeout(() => { if (state === 'recording') startRec(r); }, wait);
     };
     return r;
   }
@@ -399,11 +409,20 @@
   }
   els.gate.addEventListener('input', () => { drawThreshold(); try { localStorage.setItem('gate', els.gate.value); } catch {} });
 
+  const diagLines = [];
+  function log(msg) {
+    const t = new Date().toLocaleTimeString('vi-VN');
+    diagLines.push(t + '  ' + msg); if (diagLines.length > 60) diagLines.shift();
+    const el = $('diag'); el.textContent = diagLines.join('\n'); el.scrollTop = el.scrollHeight;
+  }
+  log('Trình duyệt: ' + (navigator.userAgent.match(/(Edg|OPR|CocCoc|Chrome|CriOS|Firefox|Version)\/[\d.]+/g) || ['?']).join(' ') + (navigator.brave ? ' (Brave)' : '')
+    + ' | Speech API: ' + (SR ? 'có' : 'KHÔNG') + ' | https: ' + (window.isSecureContext ? 'có' : 'KHÔNG') + ' | online: ' + navigator.onLine);
   function startRec(r) {
     try {
       // Use the filtered track only when something needs it (tab audio, filter, gate, chosen mic); otherwise the plain mic path is the most reliable.
       const viaTrack = tabMode || (useTrack && (els.denoise.checked || +els.gate.value > 0 || els.mic.value));
-      if (viaTrack && procTrack && procTrack.readyState === 'live') r.start(procTrack); else r.start();
+      r._viaTrack = !!(viaTrack && procTrack && procTrack.readyState === 'live');
+      if (r._viaTrack) r.start(procTrack); else r.start();
     } catch (err) {
       if (err.name === 'TypeError' && tabMode) {
         showWarn('⚠ Trình duyệt này chưa nhận dạng được âm thanh từ tab. Hãy cập nhật <b>Chrome/Edge</b> lên bản mới nhất, hoặc chọn nguồn "Micro" và mở loa ngoài.');
@@ -436,7 +455,7 @@
   }
   navigator.mediaDevices?.addEventListener?.('devicechange', listMics);
 
-  let tabMode = false;
+  let tabMode = false, peakDb = -Infinity, lastLevelLog = 0;
   async function startPipeline() {
     const filter = els.denoise.checked;
     tabMode = els.source.value === 'tab';
@@ -466,7 +485,7 @@
           echoCancellation: filter, noiseSuppression: filter, autoGainControl: true, channelCount: 1,
         } });
       } catch (err) {
-        console.warn('Mic unavailable', err); stream = null; procTrack = null; return;
+        console.warn('Mic unavailable', err); log('Không mở được micro cho bộ lọc: ' + err.name); stream = null; procTrack = null; return;
       }
       listMics();
     }
@@ -493,6 +512,8 @@
       const db = 20 * Math.log10(Math.sqrt(sum / buf.length) + 1e-9);
       const now = performance.now();
       if (db >= gateDb()) gateOpenUntil = now + 700;
+      peakDb = Math.max(peakDb, db);
+      if (state === 'recording' && now - lastLevelLog > 5000) { log('mức âm cao nhất 5s qua: ' + Math.round(peakDb) + ' dB' + (gateDb() > -Infinity ? ' (ngưỡng chặn ' + Math.round(gateDb()) + ' dB)' : '')); peakDb = -Infinity; lastLevelLog = now; }
       // Watchdog: if clear speech is reaching the filter but the recognizer returns nothing,
       // this browser can't recognise from the filtered track -> fall back to the mic directly.
       if (useTrack && state === 'recording' && db >= Math.max(gateDb(), -55)) loudMs += 50;
