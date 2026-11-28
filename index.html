@@ -148,7 +148,7 @@
       <h2>📚 Bài giảng đã lưu</h2>
       <div class="list" id="list"></div>
       <ul class="tips">
-        <li>Dùng <b>Chrome</b> hoặc <b>Edge</b>, cần có Internet.</li>
+        <li>Máy tính / Android: dùng <b>Chrome</b> hoặc <b>Edge</b>. iPhone: dùng <b>Safari</b>. Cần có Internet.</li>
         <li>Đặt điện thoại/laptop gần giảng viên hoặc gần loa lớp.</li>
         <li>Giữ tab này mở; màn hình sẽ được giữ sáng khi đang ghi.</li>
         <li>Văn bản lưu trong trình duyệt này; nhớ tải file về để giữ lâu dài.</li>
@@ -173,6 +173,12 @@
   // Chrome 135+ can recognise speech from a given (filtered) audio track; older browsers always use the default mic.
   const chromeMajor = +((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || 0);
   let useTrack = chromeMajor >= 135;
+  // On phones only one thing can use the microphone at a time: if the page opens it (filter/backup recording),
+  // speech recognition hears nothing. So on phones we let the recognizer own the mic.
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const iosNotSafari = isIOS && /CriOS|FxiOS|EdgiOS|GSA\/|OPiOS|Instagram|FBAN|FBAV|Zalo/i.test(navigator.userAgent);
+  if (isMobile) useTrack = false;
   try { if (localStorage.getItem('directMic') === '1') useTrack = false; } catch {}
 
   // ---------- State ----------
@@ -289,7 +295,7 @@
   // ---------- Speech recognition ----------
   function buildRecognizer() {
     const r = new SR();
-    r.lang = els.lang.value; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
+    r.lang = els.lang.value; r.continuous = !isMobile; // Android repeats text in continuous mode; we auto-restart after each phrase instead r.interimResults = true; r.maxAlternatives = 1;
     r.onaudiostart = () => { if (state === 'recording') setStatus('Đang nghe…'); };
     r.onspeechstart = () => { if (state === 'recording') setStatus('Đang nhận giọng nói…'); };
     r.onresult = e => {
@@ -307,6 +313,9 @@
       if (e.error === 'no-speech' || e.error === 'aborted') return;
       if (e.error === 'not-allowed') {
         showWarn('Trình duyệt chưa được cấp quyền micro. Bấm biểu tượng 🔒 trên thanh địa chỉ → cho phép Micro, rồi thử lại.');
+        stop();
+      } else if (e.error === 'service-not-allowed' && isIOS) {
+        showWarn('⚠ iPhone đang chặn nhận dạng giọng nói. Hãy: (1) mở trang bằng <b>Safari</b>; (2) vào <b>Cài đặt → Cài đặt chung → Bàn phím</b> → bật <b>Đọc chính tả</b>; (3) vào <b>Cài đặt → Safari → Micrô</b> → chọn <b>Cho phép</b>. Rồi tải lại trang.');
         stop();
       } else if (e.error === 'service-not-allowed') {
         showWarn('Trình duyệt này chặn dịch vụ nhận dạng giọng nói (thường gặp ở Brave, Opera, Cốc Cốc). Hãy mở trang bằng <b>Google Chrome</b> hoặc <b>Microsoft Edge</b>.');
@@ -337,7 +346,7 @@
     if (!current) newLecture();
     clearPlaceholder();
     if (!els.title.value.trim()) els.title.value = 'Bài giảng ' + new Date().toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' });
-    if (state === 'idle' && (await startPipeline()) === false) return;
+    if (state === 'idle' && !isMobile && (await startPipeline()) === false) return;
     rec = buildRecognizer();
     startRec(rec);
     state = 'recording'; lastFinalAt = 0; loudMs = 0; networkErrors = 0; lastResultAt = performance.now();
@@ -372,6 +381,7 @@
     els.lang.disabled = state !== 'idle'; els.recAudio.disabled = state !== 'idle';
     els.mic.disabled = state !== 'idle' || els.source.value === 'tab'; els.denoise.disabled = state !== 'idle';
     els.source.disabled = state !== 'idle';
+    [els.source, els.mic, els.denoise, els.gate, els.recAudio].forEach(e => { if (e.dataset.mobileOff) e.disabled = true; });
     els.dot.className = 'dot' + (state === 'recording' ? ' on' : state === 'paused' ? ' paused' : '');
     setStatus({ idle: 'Sẵn sàng', recording: 'Đang ghi…', paused: 'Tạm dừng' }[state]);
   }
@@ -575,7 +585,12 @@
 
   // ---------- Init ----------
   function showWarn(msg) { const w = $('warn'); w.innerHTML = msg; w.style.display = 'block'; }
-  if (!SR) {
+  if (iosNotSafari) {
+    showWarn('📱 Trên iPhone, hãy mở trang này bằng <b>Safari</b> (Chrome, ứng dụng Google, Zalo… trên iPhone thường không nhận dạng được giọng nói). Bấm nút chia sẻ / ⋯ → <b>Mở trong Safari</b>, hoặc sao chép link dán vào Safari.');
+  } else if (!SR && isIOS) {
+    showWarn('⚠ Safari chưa bật nhận dạng giọng nói. Vào <b>Cài đặt → Cài đặt chung → Bàn phím</b> → bật <b>Đọc chính tả</b>, và cập nhật iOS lên bản mới, rồi tải lại trang.');
+    els.start.disabled = true;
+  } else if (!SR) {
     showWarn('⚠ Trình duyệt này không hỗ trợ nhận dạng giọng nói. Vui lòng mở trang bằng <b>Google Chrome</b> hoặc <b>Microsoft Edge</b> (máy tính hoặc Android).');
     els.start.disabled = true;
   } else if (!window.isSecureContext) {
@@ -584,6 +599,11 @@
   try { const g = localStorage.getItem('gate'); if (g !== null) els.gate.value = g; } catch {}
   drawThreshold(); listMics(); updateHint();
   if (!navigator.mediaDevices?.getDisplayMedia) els.source.querySelector('[value=tab]').disabled = true; // phones
+  if (isMobile) {
+    [els.source, els.mic, els.denoise, els.gate, els.recAudio].forEach(e => { e.disabled = true; e.dataset.mobileOff = '1'; });
+    els.recAudio.checked = false;
+    els.hint.innerHTML = '📱 Trên điện thoại, micro chỉ dành cho phần nhận dạng giọng nói, nên tạm tắt lọc tiếng ồn và ghi âm dự phòng. Hãy đặt điện thoại gần nguồn âm thanh.';
+  }
   els.source.addEventListener('change', () => {
     const tab = els.source.value === 'tab';
     els.mic.disabled = tab; $('micLabel').style.opacity = tab ? .5 : 1;
