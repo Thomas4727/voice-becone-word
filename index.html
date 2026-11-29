@@ -186,6 +186,18 @@
         <button id="btnUndo" class="small" disabled>↶ Hoàn tác</button>
       </div>
       <hr style="border:none;border-top:1px solid var(--line);margin:16px 0">
+      <h2>☁ Đồng bộ cho Claude Projects</h2>
+      <label class="lbl" for="ghRepo">Repo GitHub <b>private</b> chứa bài giảng</label>
+      <input type="text" id="ghRepo" placeholder="VD: thomas4727/bai-giang" style="width:100%;margin-bottom:6px" spellcheck="false">
+      <label class="lbl" for="ghToken">Mã truy cập GitHub (fine-grained token)</label>
+      <input type="password" id="ghToken" placeholder="github_pat_..." style="width:100%;margin-bottom:6px" autocomplete="off" spellcheck="false">
+      <label class="chk" style="margin-bottom:6px"><input type="checkbox" id="ghAuto" checked> Tự đồng bộ khi đang ghi (2 phút/lần) và khi Kết thúc</label>
+      <div class="row" style="gap:6px">
+        <button id="btnSync" class="small">☁ Đồng bộ ngay</button>
+        <button id="btnSyncAll" class="small">Đồng bộ tất cả bài đã lưu</button>
+      </div>
+      <div class="lbl" id="ghState">Chưa thiết lập.</div>
+      <hr style="border:none;border-top:1px solid var(--line);margin:16px 0">
       <h2>📚 Bài giảng đã lưu</h2>
       <div class="list" id="list"></div>
       <ul class="tips">
@@ -430,6 +442,7 @@
     else if (els.interim.textContent) { appendFinal(els.interim.textContent); els.interim.textContent = ''; }
     if (was === 'recording') tick();
     clearInterval(timerId); stopPipeline(); releaseWakeLock(); setUI(); saveCurrent();
+    if (was !== 'idle' && $('ghAuto').checked) syncLecture(current, true);
     if (was !== 'idle') toast('Đã lưu bài giảng');
   }
   function tick() {
@@ -741,6 +754,9 @@
       else { W.job.sent = performance.now(); W.job.secs = W.job.audio.length / 16000; W.worker.postMessage({ type: 'transcribe', audio: W.job.audio }); }
     }
     const n = W.queue.length + (W.busy ? 1 : 0);
+    // Last chunks finish after "Kết thúc": sync once more when everything has been transcribed.
+    if (n === 0 && state === 'idle' && W.pendingSync) { W.pendingSync = false; setTimeout(() => { saveCurrent(); if ($('ghAuto').checked) syncLecture(current, true); }, 1500); }
+    if (n > 0 && state === 'idle') W.pendingSync = true;
     els.interim.textContent = engine() !== 'google' && (n || (!cloud && !W.ready && W.worker))
       ? (cloud || W.ready ? `⏳ Đang chuyển ${n} đoạn thành chữ…` : `⏳ Đang chờ tải mô hình… (${n} đoạn đã ghi, sẽ chuyển thành chữ sau)`)
       : '';
@@ -920,6 +936,97 @@
     updateCount(); saveCurrent();
     toast(`Đã sửa ${fixed}/${paras.length} đoạn` + (failed ? ` (${failed} nhóm lỗi, xem Chẩn đoán)` : '') + ' – có thể bấm Hoàn tác');
   };
+
+  // ---------- Sync to a private GitHub repo (Claude Projects reads it from there) ----------
+  function ghCfg() {
+    return {
+      repo: $('ghRepo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, ''),
+      token: $('ghToken').value.trim(),
+    };
+  }
+  const ghState = (msg, bad) => { const el = $('ghState'); el.innerHTML = msg; el.style.color = bad ? 'var(--rec)' : ''; };
+  const slugify = t => (t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[đĐ]/g, 'd')
+    .replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  function b64utf8(str) {
+    const bytes = new TextEncoder().encode(str); let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+  function lectureMarkdown(l) {
+    const div = document.createElement('div'); div.innerHTML = l.html || '';
+    const paras = Array.from(div.querySelectorAll('p')).map(p => p.textContent.trim()).filter(Boolean);
+    const body = paras.length ? paras.join('\n\n') : div.textContent.trim();
+    const langName = { 'vi-VN': 'Tiếng Việt', 'vi-VN+en': 'Song ngữ Việt – Anh', 'en-US': 'English', 'en-GB': 'English' }[l.lang] || l.lang;
+    return `# ${l.title || 'Bài giảng'}\n\n` +
+      `- Ngày học: ${new Date(l.createdAt).toLocaleString('vi-VN')}\n- Thời lượng ghi: ${fmt(l.duration || 0)}\n- Ngôn ngữ: ${langName}\n` +
+      (els.keywords.value.trim() ? `- Từ khóa môn học: ${els.keywords.value.trim()}\n` : '') +
+      `\n> Bản chép lời TỰ ĐỘNG từ giọng nói giảng viên – có thể nghe sai từ, nhất là thuật ngữ chuyên ngành và từ tiếng Anh. ` +
+      `Mốc [giờ:phút:giây] là thời điểm trong buổi học.\n\n## Nội dung\n\n${body}\n`;
+  }
+  function lecturePath(l) {
+    if (!l.ghPath) {
+      const d = new Date(l.createdAt), z = n => String(n).padStart(2, '0');
+      l.ghPath = `bai-giang/${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}_${slugify(l.title) || 'bai-giang'}.md`;
+    }
+    return l.ghPath;
+  }
+  async function ghPut(path, text, message) {
+    const { repo, token } = ghCfg();
+    const api = `https://api.github.com/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`;
+    const headers = { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      let sha;
+      const g = await fetch(api, { headers, cache: 'no-store' });
+      if (g.ok) sha = (await g.json()).sha;
+      else if (g.status !== 404) throw Object.assign(new Error('HTTP ' + g.status), { status: g.status });
+      const r = await fetch(api, { method: 'PUT', headers, body: JSON.stringify({ message, content: b64utf8(text), sha }) });
+      if (r.ok) return;
+      if ((r.status === 409 || r.status === 422) && attempt === 1) continue; // file changed meanwhile: refetch sha, retry
+      throw Object.assign(new Error('HTTP ' + r.status), { status: r.status });
+    }
+  }
+  const hashStr = t => { let h = 5381; for (let i = 0; i < t.length; i++) h = (h * 33 ^ t.charCodeAt(i)) >>> 0; return h.toString(36) + ':' + t.length; };
+  const ghBusy = new Set();
+  async function syncLecture(l, quiet) {
+    const { repo, token } = ghCfg();
+    if (!l || !repo || !token) { if (!quiet) ghState('⚠ Hãy điền repo và mã truy cập trước.', true); return false; }
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { ghState('⚠ Tên repo phải có dạng <b>tên-tài-khoản/tên-repo</b>.', true); return false; }
+    if (ghBusy.has(l.id)) return false;
+    const md = lectureMarkdown(l);
+    if (!(l.html || '').trim()) return false;
+    const hash = hashStr(md);
+    if (l.ghSynced === hash) { if (!quiet) ghState('✓ Đã đồng bộ, không có gì mới.'); return true; }
+    ghBusy.add(l.id); ghState('☁ Đang đồng bộ…');
+    try {
+      await ghPut(lecturePath(l), md, `Cập nhật bài giảng: ${l.title || 'Bài giảng'}`);
+      l.ghSynced = hash; l.ghSyncedAt = new Date().toISOString(); persist();
+      ghState(`✓ Đã đồng bộ lúc ${new Date().toLocaleTimeString('vi-VN')} → <code>${esc(l.ghPath)}</code>`);
+      log('GitHub: đã lưu ' + l.ghPath);
+      return true;
+    } catch (err) {
+      const m = { 401: 'Mã truy cập sai hoặc đã hết hạn – hãy tạo mã mới.', 403: 'Mã truy cập chưa có quyền <b>Contents: Read and write</b> cho repo này.',
+        404: 'Không tìm thấy repo – kiểm tra tên repo, và mã truy cập đã được chọn cho đúng repo đó chưa.' }[err.status]
+        || (err.status ? 'Lỗi GitHub (' + err.status + ').' : 'Không kết nối được GitHub (mất mạng?) – sẽ thử lại lần sau.');
+      ghState('⚠ ' + m, true); log('GitHub lỗi: ' + err.message);
+      return false;
+    } finally { ghBusy.delete(l.id); }
+  }
+  $('btnSync').onclick = () => { saveCurrent(); if (!current || !lectures.includes(current)) return toast('Chưa có bài giảng để đồng bộ'); syncLecture(current); };
+  $('btnSyncAll').onclick = async () => {
+    saveCurrent(); let ok = 0;
+    for (const l of lectures) if (await syncLecture(l, true)) ok++;
+    ghState(`✓ Đã đồng bộ ${ok}/${lectures.length} bài giảng.`, ok < lectures.length && !ghCfg().token);
+  };
+  setInterval(() => { // keep Claude up to date while the lecture is still going
+    if (state === 'recording' && $('ghAuto').checked && ghCfg().token) { saveCurrent(); syncLecture(current, true); }
+  }, 120000);
+  ['ghRepo', 'ghToken'].forEach(id => {
+    try { const v = localStorage.getItem(id); if (v) $(id).value = v; } catch {}
+    $(id).addEventListener('change', () => { try { localStorage.setItem(id, $(id).value.trim()); } catch {} });
+  });
+  try { $('ghAuto').checked = localStorage.getItem('ghAuto') !== '0'; } catch {}
+  $('ghAuto').addEventListener('change', () => { try { localStorage.setItem('ghAuto', $('ghAuto').checked ? '1' : '0'); } catch {} });
+  if (ghCfg().repo && ghCfg().token) ghState('Đã thiết lập: <code>' + esc(ghCfg().repo) + '</code>');
 
   // ---------- Backup audio recording ----------
   function startAudio(src) {
