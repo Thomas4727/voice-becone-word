@@ -107,7 +107,7 @@
           <option value="english-for-finance-and-banking">English for Finance and Banking</option>
           <option value="">Môn khác (không xếp thư mục)</option>
         </select>
-        <input type="text" id="title" placeholder="Để trống: tự đặt tên “Buổi …”" title="Tên buổi học. Để trống thì web tự đánh số Buổi 1, Buổi 2… theo từng môn">
+        <input type="text" id="title" placeholder="Tên buổi học (VD: Buổi 3)">
         <select id="lang" title="Ngôn ngữ giảng viên nói">
           <option value="vi-VN">Tiếng Việt</option>
           <option value="vi-VN+en">Song ngữ Việt – Anh</option>
@@ -416,7 +416,8 @@
     if (!current) newLecture();
     if (state === 'idle' && isPlaceholder() && !plainText()) current.createdAt = new Date().toISOString(); // date = when recording starts, not when the page opened
     clearPlaceholder();
-    if (!els.title.value.trim()) els.title.value = 'Buổi ' + await nextSession(els.subject.value);
+    if (!els.title.value.trim()) els.title.value = 'Bài giảng ' + new Date().toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' });
+    if (state === 'idle') toast('Môn: ' + (els.subject.selectedOptions[0]?.text || '') + ' → lưu vào bai-giang/' + (els.subject.value ? els.subject.value + '/' : ''));
     const simple = !whisper && $('simple').checked && els.source.value !== 'tab';
     if (simple) { tabMode = false; log('Chế độ đơn giản: không mở micro riêng, chỉ bộ nhận dạng dùng micro'); }
     if (state === 'idle' && (!isMobile || whisper) && !simple && (await startPipeline()) === false) return;
@@ -961,27 +962,6 @@
   // ---------- Sync to a private GitHub repo (Claude Projects reads it from there) ----------
   const SUBJECTS = { 'business-law': 'Business Law', 'financial-accounting': 'Financial Accounting', 'english-for-finance-and-banking': 'English for Finance and Banking' };
   try { const v = localStorage.getItem('subject'); if (v !== null) els.subject.value = v; if (current && !current.html) current.subject = els.subject.value; } catch {}
-  // Session numbering per subject: next = highest "Buổi N" seen locally or in the subject's GitHub folder + 1.
-  const sessionNum = t => { const m = /^Bu[ổô]i\s+(\d+)/i.exec((t || '').trim()); return m ? +m[1] : 0; };
-  async function nextSession(subject) {
-    let max = 0;
-    for (const l of lectures) if ((l.subject ?? '') === subject && l !== current) max = Math.max(max, sessionNum(l.title));
-    const { repo, token } = ghCfg();
-    if (repo && token && /^[\w.-]+\/[\w.-]+$/.test(repo)) {
-      try {
-        const ctl = new AbortController(); setTimeout(() => ctl.abort(), 2500);
-        const r = await fetch(`https://api.github.com/repos/${repo}/contents/bai-giang${subject ? '/' + subject : ''}`, {
-          headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' }, cache: 'no-store', signal: ctl.signal });
-        if (r.ok) for (const f of await r.json()) { const m = /_Buoi-(\d+)/i.exec(f.name || ''); if (m) max = Math.max(max, +m[1]); }
-      } catch {}
-    }
-    return max + 1;
-  }
-  async function refreshTitleHint() {
-    const n = await nextSession(els.subject.value);
-    els.title.placeholder = `Để trống: tự đặt tên “Buổi ${n}”`;
-  }
-  els.subject.addEventListener('change', refreshTitleHint);
   els.subject.addEventListener('change', () => {
     try { localStorage.setItem('subject', els.subject.value); } catch {}
     if (current) { current.subject = els.subject.value; saveCurrent(); if (current.ghPath && $('ghAuto').checked) syncLecture(current, true); }
@@ -1095,8 +1075,6 @@
   });
   try { $('ghAuto').checked = localStorage.getItem('ghAuto') !== '0'; } catch {}
   $('ghAuto').addEventListener('change', () => { try { localStorage.setItem('ghAuto', $('ghAuto').checked ? '1' : '0'); } catch {} });
-  setTimeout(refreshTitleHint, 0);
-  $('btnNew').addEventListener('click', () => setTimeout(refreshTitleHint, 0));
   if (ghCfg().repo && ghCfg().token) ghState('Đã thiết lập: <code>' + esc(ghCfg().repo) + '</code>');
 
   // ---------- Backup audio recording ----------
