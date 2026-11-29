@@ -101,7 +101,13 @@
   <div class="grid">
     <main class="card">
       <div class="row">
-        <input type="text" id="title" placeholder="Tên buổi học (VD: Tài chính doanh nghiệp – Chương 3)">
+        <select id="subject" title="Môn học – bài giảng sẽ được xếp vào thư mục riêng của môn trên GitHub">
+          <option value="business-law">Business Law</option>
+          <option value="financial-accounting">Financial Accounting</option>
+          <option value="english-for-finance-and-banking">English for Finance and Banking</option>
+          <option value="">Môn khác (không xếp thư mục)</option>
+        </select>
+        <input type="text" id="title" placeholder="Tên buổi học (VD: Chương 3 – Hợp đồng)">
         <select id="lang" title="Ngôn ngữ giảng viên nói">
           <option value="vi-VN">Tiếng Việt</option>
           <option value="vi-VN+en">Song ngữ Việt – Anh</option>
@@ -221,7 +227,7 @@
     title: $('title'), lang: $('lang'), start: $('btnStart'), pause: $('btnPause'), stop: $('btnStop'),
     transcript: $('transcript'), interim: $('interim'), dot: $('dot'), status: $('statusText'),
     timer: $('timer'), words: $('wordCount'), save: $('saveState'), list: $('list'), recAudio: $('recAudio'),
-    audioBtn: $('btnAudio'), engine: $('engine'), groqKey: $('groqKey'), groqModel: $('groqModel'), keywords: $('keywords'), glossary: $('glossary'), wmodel: $('wmodel'), source: $('source'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
+    audioBtn: $('btnAudio'), subject: $('subject'), engine: $('engine'), groqKey: $('groqKey'), groqModel: $('groqModel'), keywords: $('keywords'), glossary: $('glossary'), wmodel: $('wmodel'), source: $('source'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
   };
   // Chrome 135+ can recognise speech from a given (filtered) audio track; older browsers always use the default mic.
   const chromeMajor = +((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || 0);
@@ -255,7 +261,7 @@
 
   // ---------- Lecture management ----------
   function newLecture() {
-    current = { id: Date.now().toString(36), title: '', createdAt: new Date().toISOString(), lang: els.lang.value, html: '', duration: 0 };
+    current = { id: Date.now().toString(36), title: '', subject: els.subject.value, createdAt: new Date().toISOString(), lang: els.lang.value, html: '', duration: 0 };
     elapsed = 0; els.timer.textContent = fmt(0);
     els.title.value = ''; els.transcript.innerHTML = ''; els.interim.textContent = '';
     if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = null; }
@@ -265,7 +271,7 @@
   function openLecture(id) {
     if (state !== 'idle') return toast('Hãy kết thúc buổi đang ghi trước');
     const l = lectures.find(x => x.id === id); if (!l) return;
-    current = l; els.title.value = l.title; els.lang.value = l.lang || 'vi-VN';
+    current = l; els.title.value = l.title; els.lang.value = l.lang || 'vi-VN'; els.subject.value = l.subject ?? '';
     els.transcript.innerHTML = l.html; elapsed = l.duration || 0; els.timer.textContent = fmt(elapsed);
     els.audioBtn.disabled = true; showPlaceholder(); updateCount(); renderList();
   }
@@ -273,7 +279,7 @@
     if (!current) return;
     current.title = els.title.value.trim();
     current.html = isPlaceholder() ? '' : els.transcript.innerHTML;
-    current.lang = els.lang.value; current.duration = Math.floor(elapsed);
+    current.lang = els.lang.value; current.subject = els.subject.value; current.duration = Math.floor(elapsed);
     if (!current.html && !current.title) return;
     const i = lectures.findIndex(x => x.id === current.id);
     if (i < 0) lectures.unshift(current); else lectures[i] = current;
@@ -291,7 +297,7 @@
     lectures.forEach(l => {
       const d = document.createElement('div');
       d.className = 'item' + (current && current.id === l.id ? ' active' : '');
-      d.innerHTML = `<b>${esc(l.title || 'Chưa đặt tên')}</b><small>${new Date(l.createdAt).toLocaleString('vi-VN')} · ${fmt(l.duration || 0)}</small>
+      d.innerHTML = `<b>${esc(l.title || 'Chưa đặt tên')}</b><small>${l.subject ? esc(SUBJECTS[l.subject] || l.subject) + ' · ' : ''}${new Date(l.createdAt).toLocaleString('vi-VN')} · ${fmt(l.duration || 0)}</small>
         <button class="danger" style="float:right;padding:0 8px;margin-top:-20px" title="Xóa">✕</button>`;
       d.onclick = () => openLecture(l.id);
       d.querySelector('button').onclick = e => deleteLecture(l.id, e);
@@ -953,6 +959,12 @@
   };
 
   // ---------- Sync to a private GitHub repo (Claude Projects reads it from there) ----------
+  const SUBJECTS = { 'business-law': 'Business Law', 'financial-accounting': 'Financial Accounting', 'english-for-finance-and-banking': 'English for Finance and Banking' };
+  try { const v = localStorage.getItem('subject'); if (v !== null) els.subject.value = v; if (current && !current.html) current.subject = els.subject.value; } catch {}
+  els.subject.addEventListener('change', () => {
+    try { localStorage.setItem('subject', els.subject.value); } catch {}
+    if (current) { current.subject = els.subject.value; saveCurrent(); if (current.ghPath && $('ghAuto').checked) syncLecture(current, true); }
+  });
   function ghCfg() {
     return {
       repo: $('ghRepo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, ''),
@@ -973,17 +985,32 @@
     const body = paras.length ? paras.join('\n\n') : div.textContent.trim();
     const langName = { 'vi-VN': 'Tiếng Việt', 'vi-VN+en': 'Song ngữ Việt – Anh', 'en-US': 'English', 'en-GB': 'English' }[l.lang] || l.lang;
     return `# ${l.title || 'Bài giảng'}\n\n` +
+      (l.subject ? `- Môn học: ${SUBJECTS[l.subject] || l.subject}\n` : '') +
       `- Ngày học: ${new Date(l.createdAt).toLocaleString('vi-VN')}\n- Thời lượng ghi: ${fmt(l.duration || 0)}\n- Ngôn ngữ: ${langName}\n` +
       (els.keywords.value.trim() ? `- Từ khóa môn học: ${els.keywords.value.trim()}\n` : '') +
       `\n> Bản chép lời TỰ ĐỘNG từ giọng nói giảng viên – có thể nghe sai từ, nhất là thuật ngữ chuyên ngành và từ tiếng Anh. ` +
       `Mốc [giờ:phút:giây] là thời điểm trong buổi học.\n\n## Nội dung\n\n${body}\n`;
   }
+  // bai-giang/<môn>/<ngày>_<giờ>_<tên>.md – the file name is fixed at first sync, the folder follows the chosen subject.
   function lecturePath(l) {
-    if (!l.ghPath) {
-      const d = new Date(l.createdAt), z = n => String(n).padStart(2, '0');
-      l.ghPath = `bai-giang/${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}_${slugify(l.title) || 'bai-giang'}.md`;
+    if (!l.ghName) {
+      if (l.ghPath) l.ghName = l.ghPath.split('/').pop();
+      else {
+        const d = new Date(l.createdAt), z = n => String(n).padStart(2, '0');
+        l.ghName = `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}_${slugify(l.title) || 'bai-giang'}.md`;
+      }
     }
-    return l.ghPath;
+    return 'bai-giang/' + (l.subject ? l.subject + '/' : '') + l.ghName;
+  }
+  async function ghDelete(path, message) {
+    const { repo, token } = ghCfg();
+    const api = `https://api.github.com/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`;
+    const headers = { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+    const g = await fetch(api, { headers, cache: 'no-store' });
+    if (g.status === 404) return;
+    if (!g.ok) throw new Error('HTTP ' + g.status);
+    const r = await fetch(api, { method: 'DELETE', headers, body: JSON.stringify({ message, sha: (await g.json()).sha }) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
   }
   async function ghPut(path, text, message) {
     const { repo, token } = ghCfg();
@@ -1009,11 +1036,17 @@
     if (ghBusy.has(l.id)) return false;
     const md = lectureMarkdown(l);
     if (!(l.html || '').trim()) return false;
-    const hash = hashStr(md);
+    const path = lecturePath(l), hash = hashStr(path + '\n' + md);
     if (l.ghSynced === hash) { if (!quiet) ghState('✓ Đã đồng bộ, không có gì mới.'); return true; }
     ghBusy.add(l.id); ghState('☁ Đang đồng bộ…');
     try {
-      await ghPut(lecturePath(l), md, `Cập nhật bài giảng: ${l.title || 'Bài giảng'}`);
+      await ghPut(path, md, `Cập nhật bài giảng: ${l.title || 'Bài giảng'}`);
+      // Subject changed after an earlier sync: the file now lives in another folder, remove the old copy.
+      if (l.ghPath && l.ghPath !== path) {
+        try { await ghDelete(l.ghPath, `Chuyển bài giảng sang ${path}`); log('GitHub: đã chuyển ' + l.ghPath + ' → ' + path); }
+        catch (e) { log('GitHub: không xóa được bản cũ ' + l.ghPath + ' (' + e.message + ')'); }
+      }
+      l.ghPath = path;
       l.ghSynced = hash; l.ghSyncedAt = new Date().toISOString(); persist();
       ghState(`✓ Đã đồng bộ lúc ${new Date().toLocaleTimeString('vi-VN')} → <code>${esc(l.ghPath)}</code>`);
       log('GitHub: đã lưu ' + l.ghPath);
