@@ -114,8 +114,16 @@
       <div class="row">
         <select id="subject" title="Môn học – bài giảng sẽ được xếp vào thư mục riêng của môn trên GitHub">
           <option value="business-law">Business Law</option>
-          <option value="financial-accounting">Financial Accounting</option>
+          <option value="computer-science">Computer Science (Python)</option>
+          <option value="econometrics">Econometrics</option>
           <option value="english-for-finance-and-banking">English for Finance and Banking</option>
+          <option value="financial-accounting">Financial Accounting</option>
+          <option value="macroeconomics">Macroeconomics</option>
+          <option value="mindx-ada-data-analytics">MindX ADA – Data Analytics</option>
+          <option value="money-banking-fintech">Money, Banking and Fintech</option>
+          <option value="personal-finance">Personal Finance</option>
+          <option value="phap-luat-dai-cuong">Pháp luật đại cương</option>
+          <option value="research-methods">Research Methods</option>
           <option value="">Môn khác (không xếp thư mục)</option>
         </select>
         <input type="text" id="title" placeholder="Tên buổi học (VD: Buổi 3)">
@@ -984,7 +992,7 @@
   };
 
   // ---------- Sync to a private GitHub repo (Claude Projects reads it from there) ----------
-  const SUBJECTS = { 'business-law': 'Business Law', 'financial-accounting': 'Financial Accounting', 'english-for-finance-and-banking': 'English for Finance and Banking' };
+  const SUBJECTS = Object.fromEntries(Array.from(els.subject.options).filter(o => o.value).map(o => [o.value, o.text])); // folder -> display name
   try { const v = localStorage.getItem('subject'); if (v !== null) els.subject.value = v; if (current && !current.html) current.subject = els.subject.value; } catch {}
   els.subject.addEventListener('change', () => {
     try { localStorage.setItem('subject', els.subject.value); } catch {}
