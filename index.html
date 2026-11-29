@@ -55,6 +55,17 @@
     background: var(--bg); outline: none; white-space: pre-wrap; word-wrap: break-word;
   }
   #transcript:focus { border-color: var(--accent); }
+  .tx-wrap { position: relative; }
+  #transcript p { margin: 0 0 10px; padding: 2px 6px; border-radius: 6px; }
+  #transcript p.hot { background: var(--accent-soft); }
+  #transcript p.note { border-left: 3px solid #e3a008; background: rgba(227,160,8,.10); padding-left: 10px; }
+  #transcript p.note::before { content: '📝 Ghi chú của tôi: '; color: #b7791f; font-weight: 600; font-size: .85rem; }
+  #transcript p.doubt { background: rgba(217,48,37,.08); text-decoration: underline wavy rgba(217,48,37,.55); text-underline-offset: 4px; }
+  #transcript p.doubt::after { content: ' ⚠'; }
+  .ptools { position: absolute; right: 10px; display: none; gap: 4px; z-index: 5; background: var(--card); border: 1px solid var(--line);
+    border-radius: 8px; padding: 3px; box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+  .ptools.show { display: flex; }
+  .ptools button { padding: 3px 8px; font-size: .8rem; }
   #transcript .ts { color: var(--accent); font-size: .8rem; font-weight: 600; user-select: none; }
   #interim { color: var(--interim); font-style: italic; min-height: 1.6em; margin-top: 8px; }
   .placeholder { color: var(--muted); }
@@ -160,7 +171,15 @@
         <div class="hint" id="audioHint">Kéo thanh "Bỏ qua tiếng nhỏ" sao cho vạch đỏ nằm <b>trên</b> mức tiếng xì xào nhưng <b>dưới</b> mức giọng giảng viên.</div>
       </div>
 
-      <div id="transcript" contenteditable="true" spellcheck="false"></div>
+      <div class="tx-wrap">
+        <div id="transcript" contenteditable="true" spellcheck="false"></div>
+        <div class="ptools" id="ptools">
+          <button data-act="play" title="Nghe lại khúc ghi âm của đoạn này (chỉ có sau khi bấm Kết thúc, với bài vừa ghi)">▶ Nghe</button>
+          <button data-act="doubt" title="Đánh dấu đoạn nghi máy nghe sai / tự bịa – Claude sẽ kiểm tra kỹ">⚠ Nghi sai</button>
+          <button data-act="note" title="Thêm ghi chú của bạn ngay dưới đoạn này">📝 Ghi chú</button>
+          <button data-act="del" title="Xóa đoạn này (có thể Hoàn tác)">🗑 Xóa</button>
+        </div>
+      </div>
       <div id="interim"></div>
       <details class="diag" id="diagBox"><summary>🔧 Chẩn đoán (mở ra và chụp màn hình gửi hỗ trợ nếu không hiện chữ)</summary><pre id="diag"></pre></details>
 
@@ -175,6 +194,7 @@
         <button id="btnTxt">⬇ Tải .txt</button>
         <button id="btnDoc">⬇ Tải Word (.doc)</button>
         <button id="btnAudio" disabled>🔊 Tải ghi âm</button>
+        <button id="btnAddNote" title="Thêm ghi chú của bạn vào cuối bài">📝 Thêm ghi chú</button>
         <button id="btnNew">＋ Buổi mới</button>
       </div>
     </main>
@@ -338,7 +358,11 @@
     const now = Date.now();
     // Start a new paragraph (with timestamp) after a pause of 8s+ or every ~60s
     const lastP = els.transcript.lastElementChild;
-    const needNewP = !lastP || lastP.tagName !== 'P' || now - lastFinalAt > 8000 || (lastP.dataset.t && at - +lastP.dataset.t > 60);
+    const sel = window.getSelection();
+    const userInLastP = lastP && document.activeElement === els.transcript && sel.rangeCount && lastP.contains(sel.anchorNode);
+    const nearBottom = els.transcript.scrollHeight - els.transcript.scrollTop - els.transcript.clientHeight < 120;
+    const needNewP = !lastP || lastP.tagName !== 'P' || lastP.classList.contains('note') || userInLastP
+      || now - lastFinalAt > 8000 || (lastP.dataset.t && at - +lastP.dataset.t > 60);
     if (needNewP) {
       const p = document.createElement('p');
       p.dataset.t = at;
@@ -349,7 +373,7 @@
       lastP.appendChild(document.createTextNode(' ' + text));
     }
     lastFinalAt = now;
-    els.transcript.scrollTop = els.transcript.scrollHeight;
+    if (nearBottom) els.transcript.scrollTop = els.transcript.scrollHeight; // don't jump away while the user reads/edits above
     updateCount(); debouncedSave();
   }
 
@@ -982,7 +1006,12 @@
   }
   function lectureMarkdown(l) {
     const div = document.createElement('div'); div.innerHTML = l.html || '';
-    const paras = Array.from(div.querySelectorAll('p')).map(p => p.textContent.trim()).filter(Boolean);
+    const paras = Array.from(div.querySelectorAll('p')).map(p => {
+      const t = p.textContent.trim(); if (!t || /^\[\d\d:\d\d:\d\d\]$/.test(t)) return ''; // skip empty notes / emptied paragraphs
+      if (p.classList.contains('note')) return '> 📝 GHI CHÚ CỦA SINH VIÊN (không phải lời giảng): ' + t;
+      if (p.classList.contains('doubt')) return '⚠ [NGHI MÁY NGHE SAI / TỰ BỊA – kiểm tra kỹ] ' + t;
+      return t;
+    }).filter(Boolean);
     const body = paras.length ? paras.join('\n\n') : div.textContent.trim();
     const langName = { 'vi-VN': 'Tiếng Việt', 'vi-VN+en': 'Song ngữ Việt – Anh', 'en-US': 'English', 'en-GB': 'English' }[l.lang] || l.lang;
     return `# ${l.title || 'Bài giảng'}\n\n` +
@@ -1077,6 +1106,67 @@
   $('ghAuto').addEventListener('change', () => { try { localStorage.setItem('ghAuto', $('ghAuto').checked ? '1' : '0'); } catch {} });
   if (ghCfg().repo && ghCfg().token) ghState('Đã thiết lập: <code>' + esc(ghCfg().repo) + '</code>');
 
+  // ---------- Paragraph tools: delete / mark doubtful / add note / replay audio ----------
+  let audioLecture = null, hotP = null, player = null, hideT = null;
+  const tools = $('ptools');
+  function placeTools(p) {
+    if (hotP && hotP !== p) hotP.classList.remove('hot');
+    hotP = p;
+    if (!p) { tools.classList.remove('show'); return; }
+    p.classList.add('hot');
+    tools.querySelector('[data-act=play]').style.display = audioUrl && audioLecture === current && !p.classList.contains('note') ? '' : 'none';
+    tools.querySelector('[data-act=doubt]').textContent = p.classList.contains('doubt') ? '✓ Bỏ đánh dấu' : '⚠ Nghi sai';
+    tools.querySelector('[data-act=doubt]').style.display = p.classList.contains('note') ? 'none' : '';
+    // p.offsetTop is relative to .tx-wrap (the positioned parent): place the bar just above the paragraph.
+    tools.style.top = Math.max(2, p.offsetTop - els.transcript.scrollTop - 34) + 'px';
+    tools.classList.add('show');
+  }
+  const paraOf = node => { const el = node && (node.nodeType === 1 ? node : node.parentElement); const p = el && el.closest('#transcript p'); return p || null; };
+  els.transcript.addEventListener('mouseover', e => { clearTimeout(hideT); const p = paraOf(e.target); if (p) placeTools(p); });
+  els.transcript.addEventListener('mouseleave', () => { hideT = setTimeout(() => { if (!tools.matches(':hover')) placeTools(null); }, 400); });
+  tools.addEventListener('mouseleave', () => { hideT = setTimeout(() => placeTools(null), 400); });
+  tools.addEventListener('mouseenter', () => clearTimeout(hideT));
+  document.addEventListener('selectionchange', () => { // touch screens: show tools for the paragraph being tapped/edited
+    const s = window.getSelection(); if (!s.rangeCount) return;
+    const p = paraOf(s.anchorNode); if (p) placeTools(p);
+  });
+  els.transcript.addEventListener('scroll', () => { if (hotP) placeTools(hotP); });
+  tools.addEventListener('mousedown', e => e.preventDefault()); // keep the caret where it is
+  function newNote(after) {
+    clearPlaceholder();
+    const n = document.createElement('p'); n.className = 'note'; n.dataset.t = after ? after.dataset.t || 0 : Math.floor(elapsed);
+    n.appendChild(document.createElement('br')); // an empty editable line the caret can sit in
+    if (after) after.after(n); else els.transcript.appendChild(n);
+    const r = document.createRange(); r.setStart(n, 0); r.collapse(true);
+    els.transcript.focus(); const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    n.scrollIntoView({ block: 'nearest' }); placeTools(n);
+    return n;
+  }
+  tools.addEventListener('click', e => {
+    const act = e.target.closest('button')?.dataset.act, p = hotP;
+    if (!act || !p) return;
+    if (act === 'del') {
+      snapshot(); p.remove(); placeTools(null);
+      updateCount(); saveCurrent(); toast('Đã xóa đoạn – bấm ↶ Hoàn tác (cột phải) nếu xóa nhầm');
+    } else if (act === 'doubt') {
+      p.classList.toggle('doubt'); placeTools(p); saveCurrent();
+      toast(p.classList.contains('doubt') ? 'Đã đánh dấu nghi sai – Claude sẽ kiểm tra kỹ đoạn này' : 'Đã bỏ đánh dấu');
+    } else if (act === 'note') {
+      newNote(p);
+    } else if (act === 'play') {
+      if (!audioUrl) return;
+      if (!player) player = new Audio();
+      if (player.src !== audioUrl) player.src = audioUrl;
+      const start = +p.dataset.t || 0;
+      const next = Array.from(els.transcript.querySelectorAll('p')).map(x => +x.dataset.t || 0).filter(t => t > start).sort((a, b) => a - b)[0];
+      const end = (next || start + 30) + 1;
+      player.currentTime = Math.max(0, start - 1); player.play().catch(() => toast('Không phát được ghi âm'));
+      player.ontimeupdate = () => { if (player.currentTime >= end) player.pause(); };
+      toast(`▶ Đang phát ${fmt(start)} → ${fmt(end)}`);
+    }
+  });
+  $('btnAddNote').onclick = () => newNote(null);
+
   // ---------- Backup audio recording ----------
   function startAudio(src) {
     try {
@@ -1087,7 +1177,7 @@
         if (!audioChunks.length) return;
         const blob = new Blob(audioChunks, { type: mediaRec.mimeType || 'audio/webm' });
         if (audioUrl) URL.revokeObjectURL(audioUrl);
-        audioUrl = URL.createObjectURL(blob); els.audioBtn.disabled = false;
+        audioUrl = URL.createObjectURL(blob); audioLecture = current; els.audioBtn.disabled = false;
         toast('Ghi âm sẵn sàng để tải về');
       };
       mediaRec.start(10000);
