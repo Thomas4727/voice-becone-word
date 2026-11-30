@@ -462,7 +462,7 @@
     }
     if (whisper) {
       if (state === 'idle' && !ctx) { showWarn('⚠ Whisper cần mở được micro (hoặc tab). Hãy bấm "🎤 Thử micro" để kiểm tra.'); return; }
-      if (state === 'idle') W.floor = null; // re-measure the room's background noise for each recording
+      if (state === 'idle') W.hist = []; // re-measure the room's background noise for each recording
       rec = null; if (engine() === 'whisper') whisperLoad(); else { W.ready = true; whisperPump(); }
     } else {
       rec = buildRecognizer();
@@ -780,31 +780,33 @@
     W.worker.postMessage({ type: 'load', model, device, large, hq, language: whisperLang() });
   }
 
-  // Voice detection: Whisper invents sentences when it gets only room noise, so a block only counts
-  // as speech when it is clearly louder (12 dB+) than the room's background level, which we track:
-  // the floor drops at once to quieter blocks and rises slowly (≈0.6 dB/s) if the room gets noisier.
-  W.floor = -60;
+  // Voice detection: Whisper invents sentences when it gets only room noise, so a block counts as speech
+  // when it is clearly louder than the room's background. The background ("floor") is the level of the
+  // quietest moments in the last ~10 s (10th percentile) – the short gaps between words – so it does NOT
+  // creep up while the lecturer talks non-stop. Anything loud (above -35 dB) always counts as speech.
+  W.hist = [];
   function whisperFeed(samples) {
     if (!W.len) W.start = elapsed;
     W.buf.push(samples); W.len += samples.length;
     let sum = 0; for (const v of samples) sum += v * v;
     const db = Math.max(-90, 10 * Math.log10(sum / samples.length + 1e-12));
-    if (W.floor == null) W.floor = db; // first block of a recording: start from the current room level
-    if (db < W.floor) W.floor = Math.max(-75, db); else W.floor += 0.05;
-    const isSpeech = db > Math.max(W.floor + 10, gateDb(), -55); // 10 dB: keeps softer Vietnamese syllables
+    W.hist.push(db); if (W.hist.length > 120) W.hist.shift(); // ~10 s of 85 ms blocks
+    const sorted = W.hist.slice().sort((a, b) => a - b);
+    W.floor = Math.max(-75, sorted[Math.floor(sorted.length * 0.1)]);
+    const isSpeech = db > -35 || db > Math.max(W.floor + 8, gateDb(), -55);
     if (isSpeech) { W.speech += samples.length; W.silence = 0; } else W.silence += samples.length;
     const dur = W.len / 16000;
     if (!W.speech && dur >= 2) { W.buf = []; W.len = 0; W.silence = 0; return; } // drop leading silence
-    // Longer pieces = more context for Whisper = fewer mis-heard words (it works on up to 30 s at a time).
-    // Cut at a pause of 0.8 s once the piece is long enough; never let it pass 28 s.
-    const [minS, maxS] = engine() === 'groq' ? [8, 20] : [6, 18];
-    if ((dur >= minS && W.silence / 16000 >= 0.7) || dur >= maxS) whisperFlush();
+    // Cut at a short pause once the piece is long enough; never let it pass the maximum.
+    const [minS, maxS] = engine() === 'groq' ? [5, 15] : [6, 18];
+    if ((dur >= minS && W.silence / 16000 >= 0.5) || dur >= maxS) whisperFlush();
   }
   function whisperFlush() {
     if (!W.len) return;
     const speechSec = W.speech / 16000;
     if (speechSec < 1 && W.len / 16000 >= 1) log(`Bỏ qua ${(W.len / 16000).toFixed(0)}s không có tiếng nói rõ (ồn nền ≈ ${Math.round(W.floor)} dB) – không gửi đi để máy khỏi bịa chữ`);
     if (speechSec >= 1) {
+      log(`Gửi đoạn ${(W.len / 16000).toFixed(1)}s (có tiếng nói ${speechSec.toFixed(1)}s, ồn nền ≈ ${Math.round(W.floor)} dB)` + (W.queue.length ? ` – đang chờ ${W.queue.length} đoạn trước` : ''));
       const audio = new Float32Array(W.len); let o = 0;
       for (const b of W.buf) { audio.set(b, o); o += b.length; }
       W.queue.push({ audio, ts: W.start, lec: current }); // remember which lecture this audio belongs to
@@ -951,11 +953,14 @@
     W.lastPrompt = buildPrompt();
     if (W.lastPrompt) fd.append('prompt', W.lastPrompt);
     try {
+      // Never wait forever: a request with no answer after 30 s is cancelled and sent again.
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000), sentAt = performance.now();
       const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-        method: 'POST', headers: { Authorization: 'Bearer ' + els.groqKey.value.trim() }, body: fd,
+        method: 'POST', headers: { Authorization: 'Bearer ' + els.groqKey.value.trim() }, body: fd, signal: ctl.signal,
       });
       if (r.ok) {
-        const j = await r.json(); $('warn').style.display = 'none';
+        const j = await r.json(); clearTimeout(timer); $('warn').style.display = 'none';
+        log(`Groq trả lời sau ${((performance.now() - sentAt) / 1000).toFixed(1)}s`);
         const detected = String(j.language || '').toLowerCase();
         if (bilingual && !forceLang && detected && !/^(english|vietnamese|en|vi)$/.test(detected)) {
           log(`Groq đoán nhầm ngôn ngữ (${detected}) – gửi lại theo ${W.lastLang || 'vi'}`);
@@ -975,7 +980,7 @@
       }
       done(''); // other errors (e.g. 400): skip this chunk
     } catch (err) {
-      log('Groq: không kết nối được (' + err.message + ')');
+      log(err.name === 'AbortError' ? 'Groq không trả lời sau 30s – gửi lại' : 'Groq: không kết nối được (' + err.message + ')');
       if (attempt <= 5) { setStatus('Mất mạng – đang thử gửi lại…'); return setTimeout(() => groqTranscribe(job, attempt + 1), attempt * 3000); }
       showWarn('⚠ Không kết nối được Groq. Kiểm tra Internet; đoạn âm thanh này đã bỏ qua (vẫn có trong file ghi âm dự phòng).');
       done('');
