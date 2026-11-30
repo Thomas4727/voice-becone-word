@@ -308,6 +308,7 @@
     current.title = els.title.value.trim();
     current.html = isPlaceholder() ? '' : els.transcript.innerHTML;
     current.lang = els.lang.value; current.subject = els.subject.value; current.duration = Math.floor(elapsed);
+    if (state !== 'idle' || !current.engine) current.engine = { google: 'Google', groq: 'Groq ' + els.groqModel.value, whisper: 'Whisper trên máy (' + els.wmodel.value.split('whisper-').pop() + ')' }[engine()];
     if (!current.html && !current.title) return;
     const i = lectures.findIndex(x => x.id === current.id);
     if (i < 0) lectures.unshift(current); else lectures[i] = current;
@@ -830,7 +831,7 @@
     const kw = els.keywords.value.trim();
     const prev = plainText().replace(/\[\d\d:\d\d:\d\d\]/g, '').replace(/\s+/g, ' ').trim().slice(-200);
     const head = els.lang.value === 'vi-VN+en'
-      ? 'Bài giảng song ngữ Việt – Anh, giữ nguyên thuật ngữ tiếng Anh như time value of money, cost of capital.'
+      ? 'Lecture in English and Vietnamese. Bài giảng song ngữ Anh – Việt, mỗi câu viết đúng ngôn ngữ đã nói.'
       : els.lang.value.startsWith('vi') ? 'Bài giảng đại học bằng tiếng Việt, có dấu câu đầy đủ.' : 'University lecture.';
     // Whisper only reads ~224 tokens of prompt: keep the instruction, then the first keywords, then the latest sentence.
     return head + (kw ? ' Thuật ngữ: ' + kw.slice(0, 260).replace(/,[^,]*$/, '') + '.' : '') + (prev ? ' ' + prev.slice(-140) : '');
@@ -848,8 +849,27 @@
     persist(); renderList();
     if ($('ghAuto').checked) syncLecture(l, true);
   }
+  // Whisper sometimes loops ("53, 53, 53…", the same phrase over and over, counting 1, 2, 3… 59).
+  function collapseRepeats(text) {
+    // long runs of numbers (counting loops)
+    text = text.replace(/(?:\b\d+\b[,.\s]+){8,}(?:\b\d+\b)?[,.]?/g, ' … ');
+    // the same 1–6 word phrase repeated 3+ times in a row -> keep one
+    const words = text.split(/\s+/).filter(Boolean), norm = w => w.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    for (let n = 6; n >= 1; n--) {
+      for (let i = 0; i + n <= words.length; i++) {
+        let reps = 1;
+        while (i + (reps + 1) * n <= words.length &&
+          words.slice(i + reps * n, i + (reps + 1) * n).map(norm).join(' ') === words.slice(i, i + n).map(norm).join(' ')) reps++;
+        if (reps >= (n === 1 ? 4 : 3)) words.splice(i + n, (reps - 1) * n);
+      }
+    }
+    return words.join(' ').replace(/\s+…\s+/g, ' … ').trim();
+  }
   function handleText(raw, job, src) {
     let text = (raw || '').trim();
+    const collapsed = collapseRepeats(text);
+    if (collapsed !== text) { log('Đã cắt đoạn lặp: ' + JSON.stringify(text.slice(0, 60)) + ' → ' + JSON.stringify(collapsed.slice(0, 60))); text = collapsed; }
+    if (/^[\s.…,]*$/.test(text)) text = '';
     if (text && HALLU.test(text) && text.length < 120) { log('Bỏ câu nghi do ' + src + ' tự bịa: ' + JSON.stringify(text)); text = ''; }
     if (text && !/^[\s.…\[\]()♪-]*$/.test(text) && job && job.lec && job.lec !== current) { appendToStored(job.lec, text, job.ts); log('result (' + src + ', bài trước): ' + JSON.stringify(text.slice(0, 40))); }
     else if (text && !/^[\s.…\[\]()♪-]*$/.test(text)) { appendFinal(text, job && job.ts); log('result (' + src + '): ' + JSON.stringify(text.slice(0, 40))); }
@@ -865,20 +885,47 @@
     for (let i = 0; i < samples.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, samples[i])) * 0x7fff, true);
     return new Blob([buf], { type: 'audio/wav' });
   }
-  async function groqTranscribe(job, attempt = 1) {
+  // Keep only what Whisper actually heard: drop segments it produced over silence/noise (its own
+  // no-speech / confidence scores) and flag segments that loop (high compression ratio = repetition).
+  function cleanSegments(j) {
+    if (!Array.isArray(j.segments) || !j.segments.length) return j.text || '';
+    const kept = [];
+    for (const s of j.segments) {
+      const t = (s.text || '').trim(); if (!t) continue;
+      if (s.no_speech_prob > 0.6 && s.avg_logprob < -1) { log('Bỏ câu không có tiếng nói: ' + JSON.stringify(t.slice(0, 60))); continue; }
+      if (s.avg_logprob < -1.2) { log('Bỏ câu độ tin cậy quá thấp: ' + JSON.stringify(t.slice(0, 60))); continue; }
+      if (s.compression_ratio > 2.4) log('Câu bị lặp (đã rút gọn): ' + JSON.stringify(t.slice(0, 60)));
+      kept.push(t);
+    }
+    return kept.join(' ');
+  }
+  async function groqTranscribe(job, attempt = 1, forceLang = null) {
     const done = text => { W.job = null; W.busy = false; if (text !== undefined) handleText(text, job, 'Groq'); whisperPump(); };
+    // Bilingual: let Whisper detect the language of each chunk instead of forcing Vietnamese
+    // (forcing makes it *translate* English speech into made-up Vietnamese).
+    const bilingual = els.lang.value === 'vi-VN+en';
+    const lang = forceLang || (bilingual ? null : els.lang.value.slice(0, 2));
     const fd = new FormData();
     fd.append('file', wavBlob(job.audio), 'chunk.wav');
     fd.append('model', els.groqModel.value);
-    fd.append('language', els.lang.value.slice(0, 2));
+    if (lang) fd.append('language', lang);
     fd.append('temperature', '0');
-    fd.append('response_format', 'json');
+    fd.append('response_format', 'verbose_json');
     fd.append('prompt', buildPrompt());
     try {
       const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
         method: 'POST', headers: { Authorization: 'Bearer ' + els.groqKey.value.trim() }, body: fd,
       });
-      if (r.ok) { const j = await r.json(); $('warn').style.display = 'none'; return done(j.text); }
+      if (r.ok) {
+        const j = await r.json(); $('warn').style.display = 'none';
+        const detected = String(j.language || '').toLowerCase();
+        if (bilingual && !forceLang && detected && !/^(english|vietnamese|en|vi)$/.test(detected)) {
+          log(`Groq đoán nhầm ngôn ngữ (${detected}) – gửi lại theo ${W.lastLang || 'vi'}`);
+          return groqTranscribe(job, attempt, W.lastLang || 'vi');
+        }
+        if (/^(english|en)$/.test(detected)) W.lastLang = 'en'; else if (/^(vietnamese|vi)$/.test(detected)) W.lastLang = 'vi';
+        return done(cleanSegments(j));
+      }
       const body = await r.text().catch(() => '');
       log('Groq lỗi HTTP ' + r.status + ': ' + body.slice(0, 120));
       if (r.status === 401) { showWarn('🔑 Groq API key không đúng hoặc đã bị xóa. Hãy tạo key mới tại console.groq.com/keys và dán lại.'); W.queue.unshift(job); W.job = null; W.busy = false; return; }
@@ -994,7 +1041,20 @@
   // ---------- Sync to a private GitHub repo (Claude Projects reads it from there) ----------
   const SUBJECTS = Object.fromEntries(Array.from(els.subject.options).filter(o => o.value).map(o => [o.value, o.text])); // folder -> display name
   try { const v = localStorage.getItem('subject'); if (v !== null) els.subject.value = v; if (current && !current.html) current.subject = els.subject.value; } catch {}
+  // Each subject remembers its own lecture language (e.g. Business Law = English, Pháp luật đại cương = Tiếng Việt).
+  const langMap = () => { try { return JSON.parse(localStorage.getItem('subjectLang') || '{}'); } catch { return {}; } };
+  els.lang.addEventListener('change', () => {
+    try { localStorage.setItem('subjectLang', JSON.stringify({ ...langMap(), [els.subject.value]: els.lang.value })); } catch {}
+    langHint();
+  });
+  function langHint() {
+    if (els.lang.value === 'vi-VN+en' && engine() === 'whisper')
+      els.hint.innerHTML = '⚠ Whisper chạy trên máy <b>không tự nhận được ngôn ngữ</b> nên chế độ song ngữ sẽ hiểu mọi câu là tiếng Việt. Với lớp song ngữ hãy dùng <b>Groq</b> (tự nhận tiếng Anh / tiếng Việt cho từng câu), hoặc chọn hẳn <b>English</b> nếu giảng viên nói chủ yếu tiếng Anh.';
+  }
+  els.engine.addEventListener('change', langHint);
   els.subject.addEventListener('change', () => {
+    const remembered = langMap()[els.subject.value];
+    if (remembered && state === 'idle' && remembered !== els.lang.value) { els.lang.value = remembered; toast('Ngôn ngữ của môn này: ' + els.lang.selectedOptions[0].text); }
     try { localStorage.setItem('subject', els.subject.value); } catch {}
     if (current) { current.subject = els.subject.value; saveCurrent(); if (current.ghPath && $('ghAuto').checked) syncLecture(current, true); }
   });
@@ -1025,6 +1085,7 @@
     return `# ${l.title || 'Bài giảng'}\n\n` +
       (l.subject ? `- Môn học: ${SUBJECTS[l.subject] || l.subject}\n` : '') +
       `- Ngày học: ${new Date(l.createdAt).toLocaleString('vi-VN')}\n- Thời lượng ghi: ${fmt(l.duration || 0)}\n- Ngôn ngữ: ${langName}\n` +
+      (l.engine ? `- Bộ nhận dạng: ${l.engine}\n` : '') +
       (els.keywords.value.trim() ? `- Từ khóa môn học: ${els.keywords.value.trim()}\n` : '') +
       `\n> Bản chép lời TỰ ĐỘNG từ giọng nói giảng viên – có thể nghe sai từ, nhất là thuật ngữ chuyên ngành và từ tiếng Anh. ` +
       `Mốc [giờ:phút:giây] là thời điểm trong buổi học.\n\n## Nội dung\n\n${body}\n`;
