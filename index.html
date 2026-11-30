@@ -460,6 +460,7 @@
     }
     if (whisper) {
       if (state === 'idle' && !ctx) { showWarn('⚠ Whisper cần mở được micro (hoặc tab). Hãy bấm "🎤 Thử micro" để kiểm tra.'); return; }
+      if (state === 'idle') W.floor = null; // re-measure the room's background noise for each recording
       rec = null; if (engine() === 'whisper') whisperLoad(); else { W.ready = true; whisperPump(); }
     } else {
       rec = buildRecognizer();
@@ -700,7 +701,14 @@
               buf: [], len: 0, start: 0, speech: 0, silence: 0, files: {} };
   const whisperLang = () => els.lang.value.startsWith('vi') ? 'vietnamese' : 'english';
   // Phrases Whisper tends to invent on silence/music (from YouTube subtitles in its training data).
-  const HALLU = /subscribe|đăng ký kênh|ghiền mì gõ|la la school|amara\.org|vietsub|phụ đề (bởi|được)|cảm ơn (các bạn )?đã (theo dõi|xem)|hãy like/i;
+  // Phrases Whisper is known to invent over silence/noise (learned from YouTube subtitles).
+  const HALLU = new RegExp([
+    'subscribe', 'đăng ký kênh', 'ghiền mì gõ', 'la la school', 'amara\\.org', 'vietsub', 'phụ đề (bởi|được)',
+    'cảm ơn (các bạn )?đã (theo dõi|xem|lắng nghe)', 'hãy like', 'hẹn gặp lại (các bạn )?(trong|ở)',
+    'thanks? (you )?(so much )?for watching', 'thank you for (listening|your attention)', 'see you (in the )?next (time|video)',
+    "don'?t forget to (like|subscribe)", 'like and subscribe', 'subtitles? by', 'transcri(bed|ption) by', 'captions? by',
+    '^\\W*(you|thank you|thanks|bye|okay|ok|so|uh|um|hmm)\\W*$',
+  ].join('|'), 'i');
 
   function downsample(input, ratio) {
     const n = Math.floor(input.length / ratio), out = new Float32Array(n);
@@ -765,12 +773,19 @@
     W.worker.postMessage({ type: 'load', model, device, large, hq, language: whisperLang() });
   }
 
+  // Voice detection: Whisper invents sentences when it gets only room noise, so a block only counts
+  // as speech when it is clearly louder (12 dB+) than the room's background level, which we track:
+  // the floor drops at once to quieter blocks and rises slowly (≈0.6 dB/s) if the room gets noisier.
+  W.floor = -60;
   function whisperFeed(samples) {
     if (!W.len) W.start = elapsed;
     W.buf.push(samples); W.len += samples.length;
     let sum = 0; for (const v of samples) sum += v * v;
-    const db = 10 * Math.log10(sum / samples.length + 1e-12);
-    if (db > Math.max(gateDb(), -50)) { W.speech += samples.length; W.silence = 0; } else W.silence += samples.length;
+    const db = Math.max(-90, 10 * Math.log10(sum / samples.length + 1e-12));
+    if (W.floor == null) W.floor = db; // first block of a recording: start from the current room level
+    if (db < W.floor) W.floor = Math.max(-75, db); else W.floor += 0.05;
+    const isSpeech = db > Math.max(W.floor + 12, gateDb(), -55);
+    if (isSpeech) { W.speech += samples.length; W.silence = 0; } else W.silence += samples.length;
     const dur = W.len / 16000;
     if (!W.speech && dur >= 2) { W.buf = []; W.len = 0; W.silence = 0; return; } // drop leading silence
     const [minS, maxS] = engine() === 'groq' ? [6, 25] : [4, 18];
@@ -778,8 +793,9 @@
   }
   function whisperFlush() {
     if (!W.len) return;
-    const hasSpeech = W.speech / 16000 >= 0.4;
-    if (hasSpeech) {
+    const speechSec = W.speech / 16000;
+    if (speechSec < 1) log(`Bỏ qua ${(W.len / 16000).toFixed(0)}s không có tiếng nói rõ (ồn nền ≈ ${Math.round(W.floor)} dB) – không gửi đi để máy khỏi bịa chữ`);
+    if (speechSec >= 1) {
       const audio = new Float32Array(W.len); let o = 0;
       for (const b of W.buf) { audio.set(b, o); o += b.length; }
       W.queue.push({ audio, ts: W.start, lec: current }); // remember which lecture this audio belongs to
@@ -892,7 +908,8 @@
     const kept = [];
     for (const s of j.segments) {
       const t = (s.text || '').trim(); if (!t) continue;
-      if (s.no_speech_prob > 0.6 && s.avg_logprob < -1) { log('Bỏ câu không có tiếng nói: ' + JSON.stringify(t.slice(0, 60))); continue; }
+      if (s.no_speech_prob > 0.8 || (s.no_speech_prob > 0.5 && s.avg_logprob < -0.6)) { log('Bỏ câu không có tiếng nói: ' + JSON.stringify(t.slice(0, 60))); continue; }
+      if (t.length < 80 && HALLU.test(t)) { log('Bỏ câu máy hay tự bịa: ' + JSON.stringify(t)); continue; }
       if (s.avg_logprob < -1.2) { log('Bỏ câu độ tin cậy quá thấp: ' + JSON.stringify(t.slice(0, 60))); continue; }
       if (s.compression_ratio > 2.4) log('Câu bị lặp (đã rút gọn): ' + JSON.stringify(t.slice(0, 60)));
       kept.push(t);
