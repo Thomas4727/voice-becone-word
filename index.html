@@ -357,7 +357,7 @@
     els.words.textContent = n.toLocaleString('vi-VN') + ' từ';
   }
 
-  function appendFinal(text, tsSec) {
+  function appendFinal(text, tsSec, doubt) {
     const at = Math.floor(tsSec ?? elapsed);
     text = text.trim(); if (!text) return;
     clearPlaceholder();
@@ -371,9 +371,11 @@
     const userInLastP = lastP && document.activeElement === els.transcript && sel.rangeCount && lastP.contains(sel.anchorNode);
     const nearBottom = els.transcript.scrollHeight - els.transcript.scrollTop - els.transcript.clientHeight < 120;
     const needNewP = !lastP || lastP.tagName !== 'P' || lastP.classList.contains('note') || userInLastP
+      || !!doubt !== lastP.classList.contains('doubt') // unsure text gets its own ⚠ paragraph
       || now - lastFinalAt > 8000 || (lastP.dataset.t && at - +lastP.dataset.t > 60);
     if (needNewP) {
       const p = document.createElement('p');
+      if (doubt) p.classList.add('doubt');
       p.dataset.t = at;
       p.innerHTML = `<span class="ts" contenteditable="false">[${fmt(at)}]</span> `;
       p.appendChild(document.createTextNode(text));
@@ -789,7 +791,7 @@
     const db = Math.max(-90, 10 * Math.log10(sum / samples.length + 1e-12));
     if (W.floor == null) W.floor = db; // first block of a recording: start from the current room level
     if (db < W.floor) W.floor = Math.max(-75, db); else W.floor += 0.05;
-    const isSpeech = db > Math.max(W.floor + 12, gateDb(), -55);
+    const isSpeech = db > Math.max(W.floor + 10, gateDb(), -55); // 10 dB: keeps softer Vietnamese syllables
     if (isSpeech) { W.speech += samples.length; W.silence = 0; } else W.silence += samples.length;
     const dur = W.len / 16000;
     if (!W.speech && dur >= 2) { W.buf = []; W.len = 0; W.silence = 0; return; } // drop leading silence
@@ -863,11 +865,11 @@
     return head + (kw ? kwLabel + kwShort.replace(/[.,\s]+$/, '') + '.' : '') + (prev ? ' ' + prev.slice(-140) : '');
   }
   // Late result for a lecture that is no longer on screen (user pressed "Buổi mới" or opened another one).
-  function appendToStored(l, text, ts) {
+  function appendToStored(l, text, ts, doubt) {
     text = applyGlossary(text.trim()); text = text.charAt(0).toUpperCase() + text.slice(1);
     if (!/[.!?…,;:]$/.test(text)) text += '.';
     const div = document.createElement('div'); div.innerHTML = l.html || '';
-    const p = document.createElement('p'); p.dataset.t = Math.floor(ts || 0);
+    const p = document.createElement('p'); p.dataset.t = Math.floor(ts || 0); if (doubt) p.classList.add('doubt');
     p.innerHTML = `<span class="ts" contenteditable="false">[${fmt(Math.floor(ts || 0))}]</span> `;
     p.appendChild(document.createTextNode(text)); div.appendChild(p);
     l.html = div.innerHTML;
@@ -891,14 +893,14 @@
     }
     return words.join(' ').replace(/\s+…\s+/g, ' … ').trim();
   }
-  function handleText(raw, job, src) {
+  function handleText(raw, job, src, low) {
     let text = (raw || '').trim();
     const collapsed = collapseRepeats(text);
     if (collapsed !== text) { log('Đã cắt đoạn lặp: ' + JSON.stringify(text.slice(0, 60)) + ' → ' + JSON.stringify(collapsed.slice(0, 60))); text = collapsed; }
     if (/^[\s.…,]*$/.test(text)) text = '';
     if (text && HALLU.test(text) && text.length < 120) { log('Bỏ câu nghi do ' + src + ' tự bịa: ' + JSON.stringify(text)); text = ''; }
-    if (text && !/^[\s.…\[\]()♪-]*$/.test(text) && job && job.lec && job.lec !== current) { appendToStored(job.lec, text, job.ts); log('result (' + src + ', bài trước): ' + JSON.stringify(text.slice(0, 40))); }
-    else if (text && !/^[\s.…\[\]()♪-]*$/.test(text)) { appendFinal(text, job && job.ts); log('result (' + src + '): ' + JSON.stringify(text.slice(0, 40))); }
+    if (text && !/^[\s.…\[\]()♪-]*$/.test(text) && job && job.lec && job.lec !== current) { appendToStored(job.lec, text, job.ts, low); log('result (' + src + ', bài trước): ' + JSON.stringify(text.slice(0, 40))); }
+    else if (text && !/^[\s.…\[\]()♪-]*$/.test(text)) { appendFinal(text, job && job.ts, low); log('result (' + src + '): ' + JSON.stringify(text.slice(0, 40))); }
   }
 
   // ---------- Groq (cloud Whisper large-v3, free tier) ----------
@@ -913,21 +915,30 @@
   }
   // Keep only what Whisper actually heard: drop segments it produced over silence/noise (its own
   // no-speech / confidence scores) and flag segments that loop (high compression ratio = repetition).
+  // Returns [{t, low}] – consecutive segments grouped; low = Whisper was unsure (kept, but marked ⚠ for review).
+  // Vietnamese naturally gets lower confidence scores than English, so unsure segments are never thrown away.
   function cleanSegments(j) {
-    if (!Array.isArray(j.segments) || !j.segments.length) return j.text || '';
-    const kept = [];
+    if (!Array.isArray(j.segments) || !j.segments.length) return [{ t: j.text || '', low: false }];
+    const parts = [];
     for (const s of j.segments) {
       const t = (s.text || '').trim(); if (!t) continue;
-      if (s.no_speech_prob > 0.8 || (s.no_speech_prob > 0.5 && s.avg_logprob < -0.6)) { log('Bỏ câu không có tiếng nói: ' + JSON.stringify(t.slice(0, 60))); continue; }
+      // Whisper's own rule: skip only when it thinks nobody is speaking AND it is unsure of the words.
+      if (s.no_speech_prob > 0.6 && s.avg_logprob < -1) { log('Bỏ câu không có tiếng nói: ' + JSON.stringify(t.slice(0, 60))); continue; }
       if (t.length < 80 && HALLU.test(t)) { log('Bỏ câu máy hay tự bịa: ' + JSON.stringify(t)); continue; }
-      if (s.avg_logprob < -1.2) { log('Bỏ câu độ tin cậy quá thấp: ' + JSON.stringify(t.slice(0, 60))); continue; }
       if (s.compression_ratio > 2.4) log('Câu bị lặp (đã rút gọn): ' + JSON.stringify(t.slice(0, 60)));
-      kept.push(t);
+      const low = s.avg_logprob < -1;
+      if (low) log('Giữ câu kém chắc chắn, đánh dấu ⚠: ' + JSON.stringify(t.slice(0, 60)));
+      const last = parts[parts.length - 1];
+      if (last && last.low === low) last.t += ' ' + t; else parts.push({ t, low });
     }
-    return kept.join(' ');
+    return parts;
   }
   async function groqTranscribe(job, attempt = 1, forceLang = null) {
-    const done = text => { W.job = null; W.busy = false; if (text !== undefined) handleText(text, job, 'Groq'); whisperPump(); };
+    const done = result => {
+      W.job = null; W.busy = false;
+      if (result !== undefined) for (const part of [].concat(result)) handleText(typeof part === 'string' ? part : part.t, job, 'Groq', part.low);
+      whisperPump();
+    };
     // Bilingual: let Whisper detect the language of each chunk instead of forcing Vietnamese
     // (forcing makes it *translate* English speech into made-up Vietnamese).
     const bilingual = els.lang.value === 'vi-VN+en';
