@@ -336,11 +336,16 @@
 
   // ---------- Transcript helpers ----------
   const PH = 'Bấm “Bắt đầu ghi” và lời giảng sẽ xuất hiện ở đây…';
-  function isPlaceholder() { return els.transcript.dataset.ph === '1'; }
-  function showPlaceholder() {
-    if (!els.transcript.textContent.trim()) { els.transcript.innerHTML = `<span class="placeholder">${PH}</span>`; els.transcript.dataset.ph = '1'; }
+  // The grey hint counts as "empty" ONLY when it is the box's sole content. (A stale flag used to survive
+  // re-opening a saved lecture, so pressing Start after a page reload wiped the whole transcript.)
+  function isPlaceholder() {
+    const t = els.transcript;
+    return t.childNodes.length === 1 && t.firstChild.nodeType === 1 && t.firstChild.classList.contains('placeholder');
   }
-  function clearPlaceholder() { if (isPlaceholder()) { els.transcript.innerHTML = ''; els.transcript.dataset.ph = '0'; } }
+  function showPlaceholder() {
+    if (!els.transcript.textContent.trim()) els.transcript.innerHTML = `<span class="placeholder">${PH}</span>`;
+  }
+  function clearPlaceholder() { if (isPlaceholder()) els.transcript.innerHTML = ''; }
   els.transcript.addEventListener('focus', clearPlaceholder);
   els.transcript.addEventListener('blur', () => { showPlaceholder(); saveCurrent(); });
   els.transcript.addEventListener('input', () => { updateCount(); debouncedSave(); });
