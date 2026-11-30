@@ -635,7 +635,9 @@
       try {
         stream = await navigator.mediaDevices.getUserMedia({ audio: {
           deviceId: els.mic.value ? { exact: els.mic.value } : undefined,
-          echoCancellation: filter, noiseSuppression: filter, autoGainControl: true, channelCount: 1,
+          // The browser's call-style noise suppression distorts consonants, which hurts Whisper (it copes with
+          // room noise by itself), so it is only used for the Google recognizer.
+          echoCancellation: filter && engine() === 'google', noiseSuppression: filter && engine() === 'google', autoGainControl: true, channelCount: 1,
         } });
       } catch (err) {
         console.warn('Mic unavailable', err); log('Không mở được micro cho bộ lọc: ' + err.name); stream = null; procTrack = null; return;
@@ -680,7 +682,10 @@
     if (engine() !== 'google') {
       // Tap the filtered/gated audio, downsample to 16 kHz and cut it into phrases for Whisper.
       const sp = ctx.createScriptProcessor(4096, 1, 1), mute = ctx.createGain(); mute.gain.value = 0;
-      gateGain.connect(sp); sp.connect(mute); mute.connect(ctx.destination);
+      // Anti-aliasing before going down to 16 kHz: two steep low-pass stages at 7.5 kHz keep "s/t/f" sounds clean.
+      const aa1 = ctx.createBiquadFilter(), aa2 = ctx.createBiquadFilter();
+      [aa1, aa2].forEach(f => { f.type = 'lowpass'; f.frequency.value = 7500; f.Q.value = 0.707; });
+      gateGain.connect(aa1); aa1.connect(aa2); aa2.connect(sp); sp.connect(mute); mute.connect(ctx.destination);
       const ratio = ctx.sampleRate / 16000;
       sp.onaudioprocess = e => { if (state === 'recording') whisperFeed(downsample(e.inputBuffer.getChannelData(0), ratio)); };
     }
@@ -788,13 +793,15 @@
     if (isSpeech) { W.speech += samples.length; W.silence = 0; } else W.silence += samples.length;
     const dur = W.len / 16000;
     if (!W.speech && dur >= 2) { W.buf = []; W.len = 0; W.silence = 0; return; } // drop leading silence
-    const [minS, maxS] = engine() === 'groq' ? [6, 25] : [4, 18];
-    if ((dur >= minS && W.silence / 16000 >= 0.6) || dur >= maxS) whisperFlush();
+    // Longer pieces = more context for Whisper = fewer mis-heard words (it works on up to 30 s at a time).
+    // Cut at a pause of 0.8 s once the piece is long enough; never let it pass 28 s.
+    const [minS, maxS] = engine() === 'groq' ? [12, 28] : [6, 20];
+    if ((dur >= minS && W.silence / 16000 >= 0.8) || dur >= maxS) whisperFlush();
   }
   function whisperFlush() {
     if (!W.len) return;
     const speechSec = W.speech / 16000;
-    if (speechSec < 1) log(`Bỏ qua ${(W.len / 16000).toFixed(0)}s không có tiếng nói rõ (ồn nền ≈ ${Math.round(W.floor)} dB) – không gửi đi để máy khỏi bịa chữ`);
+    if (speechSec < 1 && W.len / 16000 >= 1) log(`Bỏ qua ${(W.len / 16000).toFixed(0)}s không có tiếng nói rõ (ồn nền ≈ ${Math.round(W.floor)} dB) – không gửi đi để máy khỏi bịa chữ`);
     if (speechSec >= 1) {
       const audio = new Float32Array(W.len); let o = 0;
       for (const b of W.buf) { audio.set(b, o); o += b.length; }
@@ -848,9 +855,12 @@
     const prev = plainText().replace(/\[\d\d:\d\d:\d\d\]/g, '').replace(/\s+/g, ' ').trim().slice(-200);
     const head = els.lang.value === 'vi-VN+en'
       ? 'Lecture in English and Vietnamese. Bài giảng song ngữ Anh – Việt, mỗi câu viết đúng ngôn ngữ đã nói.'
-      : els.lang.value.startsWith('vi') ? 'Bài giảng đại học bằng tiếng Việt, có dấu câu đầy đủ.' : 'University lecture.';
+      : els.lang.value.startsWith('vi') ? 'Bài giảng đại học bằng tiếng Việt, có dấu câu đầy đủ.'
+      : 'A university lecture in English, given by a Vietnamese lecturer. Transcribe exactly what is said, with punctuation.';
     // Whisper only reads ~224 tokens of prompt: keep the instruction, then the first keywords, then the latest sentence.
-    return head + (kw ? ' Thuật ngữ: ' + kw.slice(0, 260).replace(/,[^,]*$/, '') + '.' : '') + (prev ? ' ' + prev.slice(-140) : '');
+    const kwLabel = els.lang.value.startsWith('en') ? ' Key terms: ' : ' Thuật ngữ: '; // same language as the speech
+    const kwShort = kw.length > 260 ? kw.slice(0, 260).replace(/,[^,]*$/, '') : kw; // only trim (at a comma) when too long
+    return head + (kw ? kwLabel + kwShort.replace(/[.,\s]+$/, '') + '.' : '') + (prev ? ' ' + prev.slice(-140) : '');
   }
   // Late result for a lecture that is no longer on screen (user pressed "Buổi mới" or opened another one).
   function appendToStored(l, text, ts) {
