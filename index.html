@@ -797,8 +797,8 @@
     if (!W.speech && dur >= 2) { W.buf = []; W.len = 0; W.silence = 0; return; } // drop leading silence
     // Longer pieces = more context for Whisper = fewer mis-heard words (it works on up to 30 s at a time).
     // Cut at a pause of 0.8 s once the piece is long enough; never let it pass 28 s.
-    const [minS, maxS] = engine() === 'groq' ? [12, 28] : [6, 20];
-    if ((dur >= minS && W.silence / 16000 >= 0.8) || dur >= maxS) whisperFlush();
+    const [minS, maxS] = engine() === 'groq' ? [8, 20] : [6, 18];
+    if ((dur >= minS && W.silence / 16000 >= 0.7) || dur >= maxS) whisperFlush();
   }
   function whisperFlush() {
     if (!W.len) return;
@@ -852,18 +852,15 @@
 
   // ---------- Shared: prompt + text cleanup ----------
   // Whisper uses the prompt as "previous text": subject keywords + the last sentence help it spell terms right.
+  // Whisper reads the prompt as "the words spoken just before" – not as instructions – and copies it out
+  // when the audio is unclear. So it only gets the subject's key terms and the latest transcribed words.
   function buildPrompt() {
     const kw = els.keywords.value.trim();
-    const prev = plainText().replace(/\[\d\d:\d\d:\d\d\]/g, '').replace(/\s+/g, ' ').trim().slice(-200);
-    const head = els.lang.value === 'vi-VN+en'
-      ? 'Lecture in English and Vietnamese. Bài giảng song ngữ Anh – Việt, mỗi câu viết đúng ngôn ngữ đã nói.'
-      : els.lang.value.startsWith('vi') ? 'Bài giảng đại học bằng tiếng Việt, có dấu câu đầy đủ.'
-      : 'A university lecture in English, given by a Vietnamese lecturer. Transcribe exactly what is said, with punctuation.';
-    // Whisper only reads ~224 tokens of prompt: keep the instruction, then the first keywords, then the latest sentence.
-    const kwLabel = els.lang.value.startsWith('en') ? ' Key terms: ' : ' Thuật ngữ: '; // same language as the speech
     const kwShort = kw.length > 260 ? kw.slice(0, 260).replace(/,[^,]*$/, '') : kw; // only trim (at a comma) when too long
-    return head + (kw ? kwLabel + kwShort.replace(/[.,\s]+$/, '') + '.' : '') + (prev ? ' ' + prev.slice(-140) : '');
+    const prev = plainText().replace(/\[\d\d:\d\d:\d\d\]/g, '').replace(/\s+/g, ' ').trim().slice(-160);
+    return [kw ? kwShort.replace(/[.,\s]+$/, '') + '.' : '', prev].filter(Boolean).join(' ');
   }
+  const normText = x => (x || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   // Late result for a lecture that is no longer on screen (user pressed "Buổi mới" or opened another one).
   function appendToStored(l, text, ts, doubt) {
     text = applyGlossary(text.trim()); text = text.charAt(0).toUpperCase() + text.slice(1);
@@ -925,6 +922,8 @@
       // Whisper's own rule: skip only when it thinks nobody is speaking AND it is unsure of the words.
       if (s.no_speech_prob > 0.6 && s.avg_logprob < -1) { log('Bỏ câu không có tiếng nói: ' + JSON.stringify(t.slice(0, 60))); continue; }
       if (t.length < 80 && HALLU.test(t)) { log('Bỏ câu máy hay tự bịa: ' + JSON.stringify(t)); continue; }
+      const nt = normText(t), np = normText(W.lastPrompt);
+      if (nt.length >= 8 && np.includes(nt)) { log('Bỏ câu máy chép lại phần gợi ý (không phải lời giảng): ' + JSON.stringify(t.slice(0, 60))); continue; }
       if (s.compression_ratio > 2.4) log('Câu bị lặp (đã rút gọn): ' + JSON.stringify(t.slice(0, 60)));
       const low = s.avg_logprob < -1;
       if (low) log('Giữ câu kém chắc chắn, đánh dấu ⚠: ' + JSON.stringify(t.slice(0, 60)));
@@ -949,7 +948,8 @@
     if (lang) fd.append('language', lang);
     fd.append('temperature', '0');
     fd.append('response_format', 'verbose_json');
-    fd.append('prompt', buildPrompt());
+    W.lastPrompt = buildPrompt();
+    if (W.lastPrompt) fd.append('prompt', W.lastPrompt);
     try {
       const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
         method: 'POST', headers: { Authorization: 'Bearer ' + els.groqKey.value.trim() }, body: fd,
