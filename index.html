@@ -454,6 +454,11 @@
     const whisper = engine() !== 'google';
     if (!SR && !whisper) return;
     if (!current) newLecture();
+    // Never continue a lecture from another day (that is how a whole class got appended to an old lecture).
+    const sameDay = d => new Date(d).toDateString() === new Date().toDateString();
+    if (state === 'idle' && plainText() && !sameDay(current.createdAt)) {
+      saveCurrent(); newLecture(); toast('Bài đang mở là của ngày khác – đã tạo buổi mới cho hôm nay');
+    }
     if (state === 'idle' && isPlaceholder() && !plainText()) current.createdAt = new Date().toISOString(); // date = when recording starts, not when the page opened
     clearPlaceholder();
     if (!els.title.value.trim()) els.title.value = 'Bài giảng ' + new Date().toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' });
@@ -939,6 +944,31 @@
     }
     return parts;
   }
+  function groqForm(job, lang) {
+    const fd = new FormData();
+    fd.append('file', wavBlob(job.audio), 'chunk.wav');
+    fd.append('model', els.groqModel.value);
+    if (lang) fd.append('language', lang);
+    fd.append('temperature', '0');
+    fd.append('response_format', 'verbose_json');
+    W.lastPrompt = buildPrompt();
+    if (W.lastPrompt) fd.append('prompt', W.lastPrompt);
+    return fd;
+  }
+  // Average confidence (log-probability per token) of a Groq result, weighted by segment length; higher = surer.
+  function groqConfidence(j) {
+    let w = 0, sum = 0;
+    for (const s of j.segments || []) { const d = Math.max(0.1, (s.end || 0) - (s.start || 0)); w += d; sum += (s.avg_logprob ?? -2) * d; }
+    return w ? sum / w : -99;
+  }
+  async function groqOnce(job, lang) { // one extra request, no retries; null on any failure
+    try {
+      const ctl = new AbortController(); setTimeout(() => ctl.abort(), 30000);
+      const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + els.groqKey.value.trim() }, body: groqForm(job, lang), signal: ctl.signal });
+      return r.ok ? await r.json() : null;
+    } catch { return null; }
+  }
   async function groqTranscribe(job, attempt = 1, forceLang = null) {
     const done = result => {
       W.job = null; W.busy = false;
@@ -949,14 +979,7 @@
     // (forcing makes it *translate* English speech into made-up Vietnamese).
     const bilingual = els.lang.value === 'vi-VN+en';
     const lang = forceLang || (bilingual ? null : els.lang.value.slice(0, 2));
-    const fd = new FormData();
-    fd.append('file', wavBlob(job.audio), 'chunk.wav');
-    fd.append('model', els.groqModel.value);
-    if (lang) fd.append('language', lang);
-    fd.append('temperature', '0');
-    fd.append('response_format', 'verbose_json');
-    W.lastPrompt = buildPrompt();
-    if (W.lastPrompt) fd.append('prompt', W.lastPrompt);
+    const fd = groqForm(job, lang);
     try {
       // Never wait forever: a request with no answer after 30 s is cancelled and sent again.
       const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000), sentAt = performance.now();
@@ -971,8 +994,18 @@
           log(`Groq đoán nhầm ngôn ngữ (${detected}) – gửi lại theo ${W.lastLang || 'vi'}`);
           return groqTranscribe(job, attempt, W.lastLang || 'vi');
         }
-        if (/^(english|en)$/.test(detected)) W.lastLang = 'en'; else if (/^(vietnamese|vi)$/.test(detected)) W.lastLang = 'vi';
-        return done(cleanSegments(j));
+        let result = j, resultLang = /^(english|en)$/.test(detected) ? 'en' : /^(vietnamese|vi)$/.test(detected) ? 'vi' : forceLang;
+        // Bilingual: a Vietnamese accent often makes Whisper guess the wrong language, and it then writes
+        // nonsense in that language. When it is unsure, try the other language and keep the more confident text.
+        if (bilingual && !forceLang && resultLang && groqConfidence(j) < -0.55) {
+          const other = resultLang === 'en' ? 'vi' : 'en';
+          const alt = await groqOnce(job, other);
+          const c1 = groqConfidence(j), c2 = alt ? groqConfidence(alt) : -99;
+          if (c2 > c1) { result = alt; resultLang = other; }
+          log(`Không chắc ngôn ngữ (${resultLang === other ? 'đổi' : 'giữ'}): ${detected} ${c1.toFixed(2)} so với ${other} ${c2.toFixed(2)} → dùng bản ${resultLang === 'en' ? 'tiếng Anh' : 'tiếng Việt'}`);
+        }
+        if (resultLang) W.lastLang = resultLang;
+        return done(cleanSegments(result));
       }
       const body = await r.text().catch(() => '');
       log('Groq lỗi HTTP ' + r.status + ': ' + body.slice(0, 120));
@@ -1104,7 +1137,16 @@
     const remembered = langMap()[els.subject.value];
     if (remembered && state === 'idle' && remembered !== els.lang.value) { els.lang.value = remembered; toast('Ngôn ngữ của môn này: ' + els.lang.selectedOptions[0].text); }
     try { localStorage.setItem('subject', els.subject.value); } catch {}
-    if (current) { current.subject = els.subject.value; saveCurrent(); if (current.ghPath && $('ghAuto').checked) syncLecture(current, true); }
+    if (!current) return;
+    // A lecture that already has content keeps its subject unless the user really means to move it.
+    if (plainText() && current.subject !== undefined && current.subject !== els.subject.value && state === 'idle') {
+      const to = els.subject.selectedOptions[0].text;
+      const move = confirm(`Bài đang mở "${current.title || 'Chưa đặt tên'}" đã có nội dung.\n\n` +
+        `• OK = CHUYỂN bài này sang môn "${to}" (chỉ khi bạn lỡ chọn sai môn lúc ghi)\n` +
+        `• Hủy = tạo BUỔI MỚI cho môn "${to}" (bài cũ giữ nguyên môn cũ)`);
+      if (!move) { const keep = els.subject.value; saveCurrent(); newLecture(); els.subject.value = keep; current.subject = keep; return; }
+    }
+    current.subject = els.subject.value; saveCurrent(); if (current.ghPath && $('ghAuto').checked) syncLecture(current, true);
   });
   function ghCfg() {
     return {
@@ -1390,7 +1432,8 @@
     else { els.hint.innerHTML = 'Kéo thanh "Bỏ qua tiếng nhỏ" sao cho vạch đỏ nằm <b>trên</b> mức tiếng xì xào nhưng <b>dưới</b> mức giọng giảng viên.'; updateHint(); }
   });
   newLecture();
-  if (lectures.length) openLecture(lectures[0].id);
+  // Re-open the last lecture only if it is from today; otherwise start with a fresh one.
+  if (lectures.length && new Date(lectures[0].createdAt).toDateString() === new Date().toDateString()) openLecture(lectures[0].id);
 })();
 </script>
 </body>
