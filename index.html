@@ -135,6 +135,7 @@
         </select>
         <select id="engine" title="Bộ chuyển giọng nói thành chữ">
           <option value="google">Nhận dạng: Google (nhanh, cần mạng)</option>
+          <option value="gemini">Nhận dạng: Gemini – hiểu ngữ cảnh, song ngữ tốt nhất (miễn phí, cần mạng)</option>
           <option value="groq">Nhận dạng: Groq Whisper large – chính xác nhất (miễn phí, cần mạng)</option>
           <option value="whisper">Nhận dạng: Whisper chạy trên máy (không cần mạng)</option>
         </select>
@@ -152,6 +153,11 @@
           <option value="whisper-large-v3">large-v3 (chính xác nhất)</option>
           <option value="whisper-large-v3-turbo">large-v3-turbo (nhanh hơn)</option>
         </select>
+      </div>
+      <div class="row" id="geminiRow" style="display:none;margin-top:8px">
+        <input type="password" id="geminiKey" placeholder="Dán Gemini API key (AIza...)" autocomplete="off" spellcheck="false" style="flex:1 1 220px">
+        <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="font-size:.9rem">🔑 Lấy key miễn phí</a>
+        <span class="lbl" id="geminiModelLabel" style="margin:0">Mô hình: tự chọn</span>
       </div>
 
 
@@ -255,7 +261,7 @@
     title: $('title'), lang: $('lang'), start: $('btnStart'), pause: $('btnPause'), stop: $('btnStop'),
     transcript: $('transcript'), interim: $('interim'), dot: $('dot'), status: $('statusText'),
     timer: $('timer'), words: $('wordCount'), save: $('saveState'), list: $('list'), recAudio: $('recAudio'),
-    audioBtn: $('btnAudio'), subject: $('subject'), engine: $('engine'), groqKey: $('groqKey'), groqModel: $('groqModel'), keywords: $('keywords'), glossary: $('glossary'), wmodel: $('wmodel'), source: $('source'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
+    audioBtn: $('btnAudio'), subject: $('subject'), geminiKey: $('geminiKey'), engine: $('engine'), groqKey: $('groqKey'), groqModel: $('groqModel'), keywords: $('keywords'), glossary: $('glossary'), wmodel: $('wmodel'), source: $('source'), mic: $('mic'), denoise: $('denoise'), gate: $('gate'), bar: $('bar'), th: $('th'), hint: $('audioHint'),
   };
   // Chrome 135+ can recognise speech from a given (filtered) audio track; older browsers always use the default mic.
   const chromeMajor = +((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || 0);
@@ -308,7 +314,7 @@
     current.title = els.title.value.trim();
     current.html = isPlaceholder() ? '' : els.transcript.innerHTML;
     current.lang = els.lang.value; current.subject = els.subject.value; current.duration = Math.floor(elapsed);
-    if (state !== 'idle' || !current.engine) current.engine = { google: 'Google', groq: 'Groq ' + els.groqModel.value, whisper: 'Whisper trên máy (' + els.wmodel.value.split('whisper-').pop() + ')' }[engine()];
+    if (state !== 'idle' || !current.engine) current.engine = { google: 'Google', gemini: 'Gemini ' + (G.model || ''), groq: 'Groq ' + els.groqModel.value, whisper: 'Whisper trên máy (' + els.wmodel.value.split('whisper-').pop() + ')' }[engine()];
     if (!current.html && !current.title) return;
     const i = lectures.findIndex(x => x.id === current.id);
     if (i < 0) lectures.unshift(current); else lectures[i] = current;
@@ -466,6 +472,10 @@
     const simple = !whisper && $('simple').checked && els.source.value !== 'tab';
     if (simple) { tabMode = false; log('Chế độ đơn giản: không mở micro riêng, chỉ bộ nhận dạng dùng micro'); }
     if (state === 'idle' && (!isMobile || whisper) && !simple && (await startPipeline()) === false) return;
+    if (engine() === 'gemini' && !els.geminiKey.value.trim()) {
+      showWarn('🔑 Hãy dán <b>Gemini API key</b> vào ô bên trên trước: bấm "Lấy key miễn phí" → đăng nhập Google → <b>Create API key</b> → sao chép. Key chỉ lưu trong trình duyệt của bạn.');
+      return;
+    }
     if (engine() === 'groq' && !els.groqKey.value.trim()) {
       showWarn('🔑 Hãy dán <b>Groq API key</b> vào ô bên trên trước (bấm "Lấy key miễn phí": đăng nhập bằng Google → Create API Key → sao chép). Key chỉ lưu trong trình duyệt của bạn.');
       return;
@@ -810,7 +820,8 @@
     const dur = W.len / 16000;
     if (!W.speech && dur >= 2) { W.buf = []; W.len = 0; W.silence = 0; return; } // drop leading silence
     // Cut at a short pause once the piece is long enough; never let it pass the maximum.
-    const [minS, maxS] = engine() === 'groq' ? [5, 15] : [6, 18];
+    // Gemini's free tier limits requests per day, and it understands more with more context -> longer pieces.
+    const [minS, maxS] = engine() === 'gemini' ? [20, 40] : engine() === 'groq' ? [5, 15] : [6, 18];
     if ((dur >= minS && W.silence / 16000 >= 0.5) || dur >= maxS) whisperFlush();
   }
   function whisperFlush() {
@@ -827,10 +838,11 @@
     whisperPump();
   }
   function whisperPump() {
-    const cloud = engine() === 'groq';
+    const cloud = engine() === 'groq' || engine() === 'gemini';
     if (!W.busy && W.queue.length && (cloud || (W.ready && W.worker))) {
       W.job = W.queue.shift(); W.busy = true;
-      if (cloud) groqTranscribe(W.job);
+      if (engine() === 'gemini' && !(G.outForToday === new Date().toDateString() && els.groqKey.value.trim())) geminiTranscribe(W.job);
+      else if (cloud) groqTranscribe(W.job);
       else { W.job.sent = performance.now(); W.job.secs = W.job.audio.length / 16000; W.worker.postMessage({ type: 'transcribe', audio: W.job.audio }); }
     }
     const n = W.queue.length + (W.busy ? 1 : 0);
@@ -843,12 +855,16 @@
   }
 
   function applyEngineUI() {
-    const w = engine() === 'whisper', g = engine() === 'groq';
+    const w = engine() === 'whisper', g = engine() === 'groq', gm = engine() === 'gemini';
     els.wmodel.style.display = w ? '' : 'none';
     $('groqRow').style.display = g ? '' : 'none';
-    $('simple').closest('label').style.display = w || g ? 'none' : '';
+    $('geminiRow').style.display = gm ? '' : 'none';
+    $('simple').closest('label').style.display = w || g || gm ? 'none' : '';
     try { localStorage.setItem('engine', els.engine.value); localStorage.setItem('wmodel', els.wmodel.value); } catch {}
-    if (g) {
+    if (gm) {
+      els.start.disabled = false;
+      els.hint.innerHTML = '✨ Gemini nghe và <b>hiểu ngữ cảnh</b> (biết môn học, thuật ngữ, câu trước đó) nên ít nhầm tiếng Anh – tiếng Việt hơn. Chữ hiện sau mỗi đoạn <b>20–40 giây</b>. Miễn phí (giới hạn số lần mỗi ngày – hết lượt thì tự chuyển sang Groq nếu có key). Âm thanh được gửi tới Google.';
+    } else if (g) {
       els.start.disabled = false;
       els.hint.innerHTML = '☁ Groq chạy Whisper <b>large-v3</b> trên máy chủ: chính xác nhất, chữ hiện sau mỗi câu (vài giây). Miễn phí khoảng 8 giờ âm thanh/ngày. Âm thanh được gửi tới Groq để nhận dạng.';
     } else if (w) {
@@ -1043,6 +1059,107 @@
   ['groqKey', 'groqModel'].forEach(id => {
     try { const v = localStorage.getItem(id); if (v) $(id).value = v; } catch {}
     $(id).addEventListener('change', () => { try { localStorage.setItem(id, $(id).value.trim()); } catch {} if (id === 'groqKey') { $('warn').style.display = 'none'; whisperPump(); } });
+  });
+
+  // ---------- Gemini (Google AI Studio, free tier): context-aware transcription ----------
+  const G = { model: null, outForToday: null }; // outForToday = date string when the free daily quota ran out
+  const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
+  // Pick the newest "flash" model this key can use (names change over time, so ask the API instead of hard-coding).
+  async function geminiModel() {
+    if (G.model) return G.model;
+    try {
+      const r = await fetch(`${GEMINI_API}/models?pageSize=200`, { headers: { 'x-goog-api-key': els.geminiKey.value.trim() } });
+      if (r.ok) {
+        const list = ((await r.json()).models || [])
+          .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+          .map(m => m.name.replace(/^models\//, ''))
+          .filter(n => /^gemini-[\d.]+-flash(-latest|-preview[\w-]*)?$/.test(n));
+        const ver = n => parseFloat(n.split('-')[1]) || 0, stable = n => !/preview/.test(n);
+        list.sort((a, b) => ver(b) - ver(a) || stable(b) - stable(a));
+        G.model = list[0];
+      }
+    } catch {}
+    G.model = G.model || 'gemini-2.5-flash';
+    $('geminiModelLabel').textContent = 'Mô hình: ' + G.model;
+    log('Gemini: dùng mô hình ' + G.model);
+    return G.model;
+  }
+  function geminiInstruction() {
+    const subj = els.subject.selectedOptions[0]?.text || 'đại học';
+    const langDesc = { 'vi-VN': 'tiếng Việt (có thể xen thuật ngữ tiếng Anh)', 'vi-VN+en': 'xen kẽ tiếng Việt và tiếng Anh, có khi trong cùng một câu', 'en-US': 'tiếng Anh (giảng viên người Việt, đôi khi nói vài câu tiếng Việt)', 'en-GB': 'tiếng Anh (giảng viên người Việt, đôi khi nói vài câu tiếng Việt)' }[els.lang.value] || 'tiếng Việt và tiếng Anh';
+    const prev = plainText().replace(/\[\d\d:\d\d:\d\d\]/g, '').replace(/\s+/g, ' ').trim().slice(-600);
+    return [
+      `Bạn là bộ chép lời (transcriber) cho bài giảng môn "${subj}" ở một trường đại học tại Việt Nam. Giảng viên nói ${langDesc}.`,
+      'Nhiệm vụ: chép lại CHÍNH XÁC từng chữ giảng viên nói trong đoạn âm thanh đính kèm.',
+      'Quy tắc:',
+      '- Câu/cụm nói bằng tiếng Anh thì viết tiếng Anh, nói bằng tiếng Việt thì viết tiếng Việt có dấu. TUYỆT ĐỐI KHÔNG dịch.',
+      '- Không tóm tắt, không diễn đạt lại, không thêm ý, không sửa cách nói của giảng viên. Có dấu câu đầy đủ.',
+      `- Viết đúng chính tả các thuật ngữ của môn khi giảng viên nói tới: ${pickTerms(700) || '(không có)'}.`,
+      '- Chỗ nghe không rõ thì ghi [không rõ], không đoán bừa.',
+      '- Bỏ qua tiếng ồn, tiếng nói chuyện nhỏ của sinh viên ở xa. Nếu đoạn âm thanh không có lời giảng rõ ràng (chỉ ồn, im lặng, nhạc) thì để text rỗng. Không bao giờ tự viết câu kiểu "cảm ơn đã theo dõi", "đăng ký kênh".',
+      prev ? `- Đoạn ngay trước đó (CHỈ để hiểu ngữ cảnh, KHÔNG chép lại): "${prev}"` : '',
+      'Trả lời bằng JSON: {"text": "<lời giảng>", "confidence": "high" | "medium" | "low"} – confidence là mức bạn chắc chắn về độ chính xác của bản chép.',
+    ].filter(Boolean).join('\n');
+  }
+  function toBase64(blob) {
+    return new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(',')[1]); fr.onerror = rej; fr.readAsDataURL(blob); });
+  }
+  async function geminiTranscribe(job, attempt = 1) {
+    const done = (text, low) => { W.job = null; W.busy = false; if (text !== undefined) handleText(text, job, 'Gemini', low); whisperPump(); };
+    const key = els.geminiKey.value.trim();
+    try {
+      const model = await geminiModel();
+      const body = {
+        contents: [{ role: 'user', parts: [{ text: geminiInstruction() }, { inline_data: { mime_type: 'audio/wav', data: await toBase64(wavBlob(job.audio)) } }] }],
+        generationConfig: { temperature: 0, responseMimeType: 'application/json',
+          responseSchema: { type: 'OBJECT', properties: { text: { type: 'STRING' }, confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] } }, required: ['text'] },
+          ...(/^gemini-2\.5-flash/.test(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) }, // no "thinking" = faster
+      };
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 60000), sentAt = performance.now();
+      const r = await fetch(`${GEMINI_API}/models/${model}:generateContent`, {
+        method: 'POST', headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal });
+      clearTimeout(timer);
+      if (r.ok) {
+        const j = await r.json(); $('warn').style.display = 'none';
+        log(`Gemini trả lời sau ${((performance.now() - sentAt) / 1000).toFixed(1)}s`);
+        const raw = j.candidates?.[0]?.content?.parts?.map(x => x.text || '').join('') || '';
+        let out = { text: '', confidence: 'high' };
+        try { out = JSON.parse(raw); } catch { out.text = raw; }
+        const text = String(out.text || '').replace(/\[không rõ\]/gi, '[?]').trim();
+        if (out.confidence === 'low') log('Gemini không chắc chắn đoạn này – đánh dấu ⚠');
+        return done(text, out.confidence === 'low');
+      }
+      const msg = await r.text().catch(() => '');
+      log('Gemini lỗi HTTP ' + r.status + ': ' + msg.slice(0, 160));
+      if (r.status === 400 && /API key/i.test(msg) || r.status === 403) {
+        showWarn('🔑 Gemini API key không đúng hoặc chưa được bật. Tạo key mới tại aistudio.google.com/apikey rồi dán lại.');
+        W.queue.unshift(job); W.job = null; W.busy = false; return;
+      }
+      if (r.status === 404) { G.model = null; return setTimeout(() => geminiTranscribe(job, attempt + 1), 1000); } // model renamed: pick again
+      if (r.status === 429 || r.status >= 500) {
+        const daily = /per ?day|PerDay|daily/i.test(msg);
+        if ((daily || attempt >= 4) && els.groqKey.value.trim()) { // out of free Gemini requests: keep the lecture going with Groq
+          if (daily) { G.outForToday = new Date().toDateString(); els.hint.innerHTML = '⏳ <b>Đã hết lượt Gemini miễn phí hôm nay</b> – phần còn lại của buổi học đang dùng <b>Groq</b>. Ngày mai Gemini dùng lại được.'; }
+          log('Gemini hết lượt/bận – chuyển đoạn này sang Groq');
+          return groqTranscribe(job);
+        }
+        const wait = Math.min(60, attempt * 10);
+        setStatus('Gemini bận / hết lượt tạm thời – thử lại sau ' + wait + 's');
+        if (daily) showWarn('⏳ Đã hết lượt Gemini miễn phí hôm nay. Âm thanh vẫn được giữ; dán thêm <b>Groq key</b> để tiếp tục bằng Groq.');
+        return setTimeout(() => geminiTranscribe(job, attempt + 1), wait * 1000);
+      }
+      done(''); // other errors: skip this piece (it is still in the backup recording)
+    } catch (err) {
+      log(err.name === 'AbortError' ? 'Gemini không trả lời sau 60s – gửi lại' : 'Gemini: không kết nối được (' + err.message + ')');
+      if (attempt <= 4) return setTimeout(() => geminiTranscribe(job, attempt + 1), attempt * 3000);
+      showWarn('⚠ Không kết nối được Gemini. Kiểm tra Internet; đoạn âm thanh này đã bỏ qua (vẫn có trong file ghi âm dự phòng).');
+      done('');
+    }
+  }
+  try { const v = localStorage.getItem('geminiKey'); if (v) els.geminiKey.value = v; } catch {}
+  els.geminiKey.addEventListener('change', () => {
+    try { localStorage.setItem('geminiKey', els.geminiKey.value.trim()); } catch {}
+    G.model = null; $('warn').style.display = 'none'; whisperPump();
   });
 
   // ---------- Terminology: glossary corrections + AI term fixing ----------
