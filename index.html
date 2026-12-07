@@ -697,7 +697,9 @@
       // Anti-aliasing before going down to 16 kHz: two steep low-pass stages at 7.5 kHz keep "s/t/f" sounds clean.
       const aa1 = ctx.createBiquadFilter(), aa2 = ctx.createBiquadFilter();
       [aa1, aa2].forEach(f => { f.type = 'lowpass'; f.frequency.value = 7500; f.Q.value = 0.707; });
-      gateGain.connect(aa1); aa1.connect(aa2); aa2.connect(sp); sp.connect(mute); mute.connect(ctx.destination);
+      // Whisper gets the full audio (NOT the gated one): the gate cut quiet syllables and turned speech into
+      // "The. Same. With the."; silence is already skipped by the voice detection in whisperFeed.
+      node.connect(aa1); aa1.connect(aa2); aa2.connect(sp); sp.connect(mute); mute.connect(ctx.destination);
       const ratio = ctx.sampleRate / 16000;
       sp.onaudioprocess = e => { if (state === 'recording') whisperFeed(downsample(e.inputBuffer.getChannelData(0), ratio)); };
     }
@@ -720,7 +722,7 @@
   // Phrases Whisper tends to invent on silence/music (from YouTube subtitles in its training data).
   // Phrases Whisper is known to invent over silence/noise (learned from YouTube subtitles).
   const HALLU = new RegExp([
-    'subscribe', 'đăng ký kênh', 'ghiền mì gõ', 'la la school', 'amara\\.org', 'vietsub', 'phụ đề (bởi|được)',
+    'subscribe', 'đăng k[ýí]( cho)? kênh', 'ghiền mì gõ', 'la ?la ?school', 'video hấp dẫn', 'không bỏ lỡ (những )?video', 'amara\\.org', 'vietsub', 'phụ đề (bởi|được)',
     'cảm ơn (các bạn )?đã (theo dõi|xem|lắng nghe)', 'hãy like', 'hẹn gặp lại (các bạn )?(trong|ở)',
     'thanks? (you )?(so much )?for watching', 'thank you for (listening|your attention)', 'see you (in the )?next (time|video)',
     "don'?t forget to (like|subscribe)", 'like and subscribe', 'subtitles? by', 'transcri(bed|ption) by', 'captions? by',
@@ -914,6 +916,9 @@
   }
   function handleText(raw, job, src, low) {
     let text = (raw || '').trim();
+    // drop invented sentences even when they sit inside real speech
+    const kept = text.split(/(?<=[.!?…])\s+/).filter(sen => { const bad = sen.length < 160 && HALLU.test(sen); if (bad) log('Bỏ câu máy hay tự bịa: ' + JSON.stringify(sen)); return !bad; });
+    text = kept.join(' ');
     const collapsed = collapseRepeats(text);
     if (collapsed !== text) { log('Đã cắt đoạn lặp: ' + JSON.stringify(text.slice(0, 60)) + ' → ' + JSON.stringify(collapsed.slice(0, 60))); text = collapsed; }
     if (/^[\s.…,]*$/.test(text)) text = '';
@@ -943,7 +948,8 @@
       const t = (s.text || '').trim(); if (!t) continue;
       // Whisper's own rule: skip only when it thinks nobody is speaking AND it is unsure of the words.
       if (s.no_speech_prob > 0.6 && s.avg_logprob < -1) { log('Bỏ câu không có tiếng nói: ' + JSON.stringify(t.slice(0, 60))); continue; }
-      if (t.length < 80 && HALLU.test(t)) { log('Bỏ câu máy hay tự bịa: ' + JSON.stringify(t)); continue; }
+      // A short segment that is only an invented phrase is dropped here; longer ones are cleaned sentence by sentence later.
+      if (t.length < 60 && HALLU.test(t)) { log('Bỏ câu máy hay tự bịa: ' + JSON.stringify(t)); continue; }
       const nt = normText(t), np = normText(W.lastPrompt);
       if (nt.length >= 8 && np.includes(nt)) { log('Bỏ câu máy chép lại phần gợi ý (không phải lời giảng): ' + JSON.stringify(t.slice(0, 60))); continue; }
       if (s.compression_ratio > 2.4) log('Câu bị lặp (đã rút gọn): ' + JSON.stringify(t.slice(0, 60)));
