@@ -209,9 +209,9 @@
 
     <aside class="card">
       <h2>📖 Thuật ngữ môn học</h2>
-      <label class="lbl" for="keywords">Từ khóa (giúp Groq viết đúng; cách nhau bằng dấu phẩy)</label>
-      <textarea id="keywords" rows="3" placeholder="VD: NPV, IRR, WACC, cost of capital, lãi suất chiết khấu, trái phiếu"></textarea>
-      <button id="btnFinTerms" class="small">＋ Thêm bộ thuật ngữ Tài chính – Ngân hàng</button>
+      <label class="lbl" for="keywords">Từ khóa của môn <b id="kwSubject"></b> – tự nạp theo môn đã chọn, giúp Groq nghe đúng thuật ngữ (sửa được, web nhớ riêng từng môn)</label>
+      <textarea id="keywords" rows="5" placeholder="VD: NPV, IRR, WACC, cost of capital, lãi suất chiết khấu, trái phiếu"></textarea>
+      <button id="btnFinTerms" class="small" title="Đặt lại từ khóa và bảng sửa từ về bộ có sẵn của môn này">↺ Dùng bộ thuật ngữ có sẵn của môn</button>
       <label class="lbl" for="glossary">Bảng sửa từ – mỗi dòng: <code>chữ sai => chữ đúng</code></label>
       <textarea id="glossary" rows="4" placeholder="nét pre sần va liu => Net Present Value&#10;bê ta => beta&#10;rô e => ROE"></textarea>
       <div class="row" style="gap:6px">
@@ -299,7 +299,7 @@
   function openLecture(id) {
     if (state !== 'idle') return toast('Hãy kết thúc buổi đang ghi trước');
     const l = lectures.find(x => x.id === id); if (!l) return;
-    current = l; els.title.value = l.title; els.lang.value = l.lang || 'vi-VN'; els.subject.value = l.subject ?? '';
+    current = l; els.title.value = l.title; els.lang.value = l.lang || 'vi-VN'; els.subject.value = l.subject ?? ''; loadSubjectTerms();
     els.transcript.innerHTML = l.html; elapsed = l.duration || 0; els.timer.textContent = fmt(elapsed);
     els.audioBtn.disabled = true; showPlaceholder(); updateCount(); renderList();
   }
@@ -866,11 +866,21 @@
   // Whisper uses the prompt as "previous text": subject keywords + the last sentence help it spell terms right.
   // Whisper reads the prompt as "the words spoken just before" – not as instructions – and copies it out
   // when the audio is unclear. So it only gets the subject's key terms and the latest transcribed words.
+  // Whisper only reads ~224 tokens, so not every term fits: terms that already came up in the last
+  // few minutes of the lecture go first (the lecturer is likely still on that topic), then the rest in list order.
+  function pickTerms(max = 320) {
+    const terms = els.keywords.value.split(/[,;\n]+/).map(t => t.trim()).filter(Boolean);
+    const recent = plainText().slice(-2500).toLowerCase();
+    const hit = t => t.toLowerCase().split(/\s*[()/]\s*/).filter(x => x.length > 2).some(x => recent.includes(x));
+    const ordered = [...terms.filter(hit), ...terms.filter(t => !hit(t))];
+    let out = '';
+    for (const t of ordered) { if ((out + ', ' + t).length > max) break; out = out ? out + ', ' + t : t; }
+    return out;
+  }
   function buildPrompt() {
-    const kw = els.keywords.value.trim();
-    const kwShort = kw.length > 260 ? kw.slice(0, 260).replace(/,[^,]*$/, '') : kw; // only trim (at a comma) when too long
+    const kw = pickTerms();
     const prev = plainText().replace(/\[\d\d:\d\d:\d\d\]/g, '').replace(/\s+/g, ' ').trim().slice(-160);
-    return [kw ? kwShort.replace(/[.,\s]+$/, '') + '.' : '', prev].filter(Boolean).join(' ');
+    return [kw ? kw + '.' : '', prev].filter(Boolean).join(' ');
   }
   const normText = x => (x || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   // Late result for a lecture that is no longer on screen (user pressed "Buổi mới" or opened another one).
@@ -1024,18 +1034,46 @@
       done('');
     }
   }
-  ['groqKey', 'groqModel', 'keywords', 'glossary'].forEach(id => {
+  ['groqKey', 'groqModel'].forEach(id => {
     try { const v = localStorage.getItem(id); if (v) $(id).value = v; } catch {}
     $(id).addEventListener('change', () => { try { localStorage.setItem(id, $(id).value.trim()); } catch {} if (id === 'groqKey') { $('warn').style.display = 'none'; whisperPump(); } });
   });
 
   // ---------- Terminology: glossary corrections + AI term fixing ----------
   const FIN_TERMS = 'NPV (Net Present Value), IRR, WACC, ROE, ROA, EPS, P/E, EBIT, EBITDA, CAPM, beta, cost of capital, time value of money, cash flow, dòng tiền, lãi suất chiết khấu, lãi kép, giá trị hiện tại, giá trị tương lai, trái phiếu, cổ phiếu, cổ tức, coupon, yield to maturity, duration, đòn bẩy tài chính, thanh khoản, tỷ giá, lạm phát, Ngân hàng Nhà nước, tín dụng, nợ xấu, Basel III, CAR, LDR, NIM, repo, forward, futures, option, swap, hedging, portfolio, diversification, VN-Index, HOSE';
-  $('btnFinTerms').onclick = () => {
-    const have = els.keywords.value.trim();
-    els.keywords.value = have ? have.replace(/[,\s]*$/, '') + ', ' + FIN_TERMS : FIN_TERMS;
-    els.keywords.dispatchEvent(new Event('change')); toast('Đã thêm bộ thuật ngữ – bạn có thể sửa/bớt');
+  // Built-in terms per subject (taken from each subject's summary file in the lecture repo). Most important first.
+  const SUBJECT_TERMS = {
+    'business-law': 'Law on Enterprises 2020, Article, clause, enterprise, limited liability company, LLC, multi-member LLC, single-member LLC, joint stock company, JSC, partnership, general partner, limited partner, sole proprietorship, private enterprise, member, shareholder, founding shareholder, charter capital, capital contribution, stake, shares, ordinary shares, preference shares, dividend, bonds, Board of Members, Chairperson, Director, General Director, Board of Controllers, General Meeting of Shareholders, Board of Directors, legal entity, legal status, legal facts, legal issue, liability regime, limited liability, unlimited liability, enterprise registration certificate, legal representative, reorganization, public company, listed company, securities market, Law on Securities, Civil Code, land use rights, VND',
+    'financial-accounting': 'debit, credit, journal entry, ledger, trial balance, balance sheet, income statement, B01-DN, B02-DN, assets, liabilities, owner\'s equity, accounting equation, cash in transit, accounts receivable, accounts payable, advances from customers, allowance for doubtful debts, inventory, cost of goods sold, FOB shipping point, FOB destination, fixed assets, historical cost, depreciation, straight-line, VAT, input VAT, revenue, accrual, prepaid expenses, overhead, direct materials, direct labor, work in process, finished goods, MISA AMIS, VAS, Thông tư 200, Thông tư 99, tài khoản 111, 112, 113, 131, 141, 154, 331, 511, 515, 1331, 2293, bút toán, Nợ, Có, giá vốn hàng bán, chi phí sản xuất chung',
+    'english-for-finance-and-banking': 'fraud, fraudulent, embezzlement, money laundering, inflation, interest rate, central bank, commercial bank, deposit, loan, mortgage, collateral, credit card, debit card, overdraft, savings account, checking account, investment, portfolio, stocks, bonds, dividend, equity, assets, liabilities, revenue, profit, budget, exchange rate, currency, recession, monetary policy, fiscal policy, financial statement, audit, compliance, regulation, fintech',
+    'computer-science': 'Python, variable, data type, integer, float, string, boolean, list, tuple, dictionary, set, function, parameter, argument, return, loop, for loop, while loop, if else, condition, index, slicing, module, import, class, object, method, exception, try except, algorithm, recursion, file, input, print',
+    'econometrics': 'regression, OLS, ordinary least squares, dependent variable, independent variable, coefficient, intercept, residual, R-squared, adjusted R-squared, standard error, t-statistic, p-value, F-test, hypothesis testing, null hypothesis, significance level, multicollinearity, heteroskedasticity, autocorrelation, dummy variable, panel data, fixed effects, random effects, Hausman test, VAIC, ROA, Stata, EViews',
+    'macroeconomics': 'GDP, GNP, real GDP, nominal GDP, inflation, CPI, unemployment, aggregate demand, aggregate supply, monetary policy, fiscal policy, central bank, money supply, interest rate, exchange rate, savings, investment, consumption, government spending, net exports, economic growth, productivity, recession, Mankiw',
+    'mindx-ada-data-analytics': 'data analytics, Excel, Google Sheets, pivot table, VLOOKUP, XLOOKUP, SQL, SELECT, WHERE, GROUP BY, JOIN, Power BI, dashboard, DAX, data cleaning, data visualization, chart, KPI, Python, pandas, dataset, ChatGPT, prompt',
+    'money-banking-fintech': 'money, money supply, central bank, State Bank of Vietnam, commercial bank, interest rate, monetary policy, deposit, loan, credit, reserve requirement, liquidity, financial intermediation, fintech, digital banking, e-wallet, blockchain, cryptocurrency, payment system, peer-to-peer lending, Basel',
+    'personal-finance': 'budget, income, expenses, saving, emergency fund, compound interest, time value of money, credit score, debt, loan, mortgage, insurance, investment, stocks, bonds, mutual fund, ETF, diversification, risk, return, retirement, tax, net worth, financial goals',
+    'phap-luat-dai-cuong': 'nhà nước, pháp luật, quy phạm pháp luật, văn bản quy phạm pháp luật, Hiến pháp, Bộ luật Dân sự, Bộ luật Hình sự, quan hệ pháp luật, chủ thể, khách thể, năng lực pháp luật, năng lực hành vi, vi phạm pháp luật, trách nhiệm pháp lý, Quốc hội, Chính phủ, Tòa án, Viện kiểm sát, chủ nghĩa Mác-Lênin',
+    'research-methods': 'research question, hypothesis, literature review, research gap, methodology, qualitative, quantitative, survey, questionnaire, sample, sampling, variable, data collection, data analysis, reliability, validity, Cronbach\'s alpha, regression, citation, APA, reference, abstract, conclusion',
   };
+  const SUBJECT_GLOSSARY = { // mis-hearings already seen in recorded lectures -> fixed automatically
+    'business-law': 'muti-vomember => multi-member\nmulti-vocabulary => multi-member\nmulti-programmer => multi-member\ncapital chapter => charter capital\ncapital channel => charter capital\nsame voters => shareholders\ndoorstep company => joint stock company\nZoloft subcompany => joint stock company\nsecurity market => securities market\nNinh Dạc Lai => Law on Enterprises\nLand in Ryan => land use rights',
+  };
+  const subjKey = (kind, s = els.subject.value) => `${kind}:${s || 'other'}`;
+  function loadSubjectTerms() {
+    const s = els.subject.value;
+    let kw = null, gl = null;
+    try { kw = localStorage.getItem(subjKey('kw')); gl = localStorage.getItem(subjKey('gl')); } catch {}
+    els.keywords.value = kw ?? SUBJECT_TERMS[s] ?? '';
+    els.glossary.value = gl ?? SUBJECT_GLOSSARY[s] ?? '';
+    $('kwSubject').textContent = els.subject.selectedOptions[0]?.text || '';
+  }
+  els.keywords.addEventListener('change', () => { try { localStorage.setItem(subjKey('kw'), els.keywords.value.trim()); } catch {} });
+  els.glossary.addEventListener('change', () => { try { localStorage.setItem(subjKey('gl'), els.glossary.value.trim()); } catch {} });
+  $('btnFinTerms').onclick = () => {
+    try { localStorage.removeItem(subjKey('kw')); localStorage.removeItem(subjKey('gl')); } catch {}
+    loadSubjectTerms(); toast('Đã dùng bộ thuật ngữ có sẵn của môn ' + (els.subject.selectedOptions[0]?.text || ''));
+  };
+  els.subject.addEventListener('change', loadSubjectTerms);
 
   const escRe = t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   function glossaryRules() {
@@ -1418,6 +1456,7 @@
     if (!navigator.gpu && !m) els.wmodel.value = 'onnx-community/whisper-base';
   } catch {}
   applyEngineUI();
+  loadSubjectTerms(); // terms + corrections of the selected subject
   $('simple').addEventListener('change', () => { try { localStorage.setItem('simple', $('simple').checked ? '1' : '0'); } catch {} });
   if (!navigator.mediaDevices?.getDisplayMedia) els.source.querySelector('[value=tab]').disabled = true; // phones
   if (isMobile) {
